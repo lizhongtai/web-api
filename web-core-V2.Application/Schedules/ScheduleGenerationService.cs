@@ -1,0 +1,175 @@
+using SqlSugar;
+using web_core_V2.Core.Infrastructure.Support;
+using web_core_V2.Core.Common.Extensions;
+using web_core_V2.Core.Domain.Constants;
+using web_core_V2.Core.Domain.Entities;
+using web_core_V2.Core.Domain.Enums;
+
+namespace web_core_V2.Application.Schedules;
+
+/// <summary>
+/// 周期规则 → 课程实例生成器（doc 11）
+/// 不依赖登录上下文，既可以被 Service 调用，也可以被 Hangfire Job 按租户调用。
+/// </summary>
+public sealed class ScheduleGenerationService(
+    ILogger<ScheduleGenerationService> logger,
+    IRepository<CourseStudent> courseStudentRepo,
+    IRepository<NotificationTask> notificationTaskRepo,
+    IRepository<Schedule> scheduleRepo,
+    IRepository<ScheduleRule> scheduleRuleRepo,
+    IRepository<ScheduleStudent> scheduleStudentRepo) : IScoped
+{
+    private readonly IRepository<CourseStudent> _courseStudentRepo = courseStudentRepo;
+    private readonly IRepository<NotificationTask> _notificationTaskRepo = notificationTaskRepo;
+    private readonly IRepository<Schedule> _scheduleRepo = scheduleRepo;
+    private readonly IRepository<ScheduleRule> _scheduleRuleRepo = scheduleRuleRepo;
+    private readonly IRepository<ScheduleStudent> _scheduleStudentRepo = scheduleStudentRepo;
+
+
+    public async Task<int> GenerateAsync(long tenantId, int days = 60, long operatorId = 0)
+    {
+        var today = DateTime.UtcNow.AddHours(8).Date;
+        var horizon = today.AddDays(days);
+        var now = DateTime.UtcNow;
+
+        var rules = await _scheduleRuleRepo.AsQueryable()
+            .Where(x => x.TenantId == tenantId && x.IsDeleted == false &&
+                        x.Status == (int)CommonStatus.Enabled && x.EndDate >= today)
+            .ToListAsync();
+
+        var generated = 0;
+
+        foreach (var rule in rules)
+        {
+            if (rule.RepeatType == (int)RepeatType.Weekly && rule.Weekdays.Count == 0)
+            {
+                continue;
+            }
+
+            var from = rule.StartDate.Date < today ? today : rule.StartDate.Date;
+            var to = rule.EndDate.Date > horizon ? horizon : rule.EndDate.Date;
+            var startTime = TimeSpan.Parse(rule.StartTime);
+            var endTime = TimeSpan.Parse(rule.EndTime);
+
+            for (var date = from; date <= to; date = date.AddDays(1))
+            {
+                if (rule.RepeatType == (int)RepeatType.Weekly && !rule.Weekdays.Contains((int)date.DayOfWeek))
+                {
+                    continue;
+                }
+
+                if (rule.RepeatType == (int)RepeatType.Monthly && date.Day != rule.StartDate.Day)
+                {
+                    continue;
+                }
+
+                var start = (date + startTime).ToUtc();
+                var end = (date + endTime).ToUtc();
+
+                if (end <= now)
+                {
+                    continue;
+                }
+
+                if (await HasConflictAsync(tenantId, rule.TeacherId, start, end))
+                {
+                    continue;
+                }
+
+                var duplicated = await _scheduleRepo.AsQueryable()
+                    .AnyAsync(x => x.TenantId == tenantId && x.RuleId == rule.Id &&
+                                   x.TeacherId == rule.TeacherId && x.StartTime == start && x.IsDeleted == false);
+
+                if (duplicated)
+                {
+                    continue;
+                }
+
+                var schedule = new Schedule
+                {
+                    TenantId = tenantId,
+                    TeacherId = rule.TeacherId,
+                    CourseId = rule.CourseId,
+                    RuleId = rule.Id,
+                    ScheduleNo = GenerateScheduleNo(),
+                    StartTime = start,
+                    EndTime = end,
+                    Location = rule.Location,
+                    Status = (int)ScheduleStatus.Scheduled,
+                    SourceType = (int)ScheduleSourceType.Rule,
+                    Remark = rule.Remark,
+                    CreatedTime = now,
+                    CreatedUserId = operatorId > 0 ? operatorId : rule.CreatedUserId
+                };
+
+                try
+                {
+                    schedule.Id = await _scheduleRepo.Insertable(schedule).ExecuteReturnBigIdentityAsync();
+                    await SyncStudentsByCourseAsync(tenantId, schedule, rule.CourseId, operatorId);
+                    await CreateReminderTasksAsync(schedule, now);
+                    generated++;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "周期排课生成跳过 date={Date} ruleId={RuleId}", date, rule.Id);
+                }
+            }
+        }
+
+        return generated;
+    }
+
+    private async Task<bool> HasConflictAsync(long tenantId, long teacherId, DateTime start, DateTime end)
+        => await _scheduleRepo.AsQueryable()
+            .Where(x => x.TenantId == tenantId)
+            .Where(x => x.TeacherId == teacherId)
+            .Where(x => ScheduleConflictStatuses.Value.Contains(x.Status))
+            .Where(x => x.IsDeleted == false)
+            .Where(x => x.StartTime < end && x.EndTime > start)
+            .AnyAsync();
+
+    private async Task SyncStudentsByCourseAsync(long tenantId, Schedule schedule, long courseId, long operatorId)
+    {
+        var studentIds = await _courseStudentRepo.AsQueryable()
+            .Where(x => x.CourseId == courseId && x.TenantId == tenantId && x.IsDeleted == false &&
+                        x.Status == (int)CommonStatus.Enabled)
+            .Select(x => x.StudentId)
+            .ToListAsync();
+
+        if (studentIds.Count == 0)
+        {
+            return;
+        }
+
+        var rows = studentIds.Distinct().Select(studentId => new ScheduleStudent
+        {
+            TenantId = tenantId,
+            ScheduleId = schedule.Id,
+            StudentId = studentId,
+            Status = (int)ScheduleStudentStatus.Normal,
+            CreatedTime = DateTime.UtcNow,
+            CreatedUserId = operatorId > 0 ? operatorId : null
+        }).ToArray();
+
+        await _scheduleStudentRepo.Insertable(rows).ExecuteCommandAsync();
+    }
+
+    private async Task CreateReminderTasksAsync(Schedule schedule, DateTime now)
+    {
+        var userIds = await _scheduleStudentRepo.AsQueryable()
+            .InnerJoin<Student>((ss, s) => ss.StudentId == s.Id)
+            .Where((ss, s) => ss.ScheduleId == schedule.Id && ss.TenantId == schedule.TenantId && ss.IsDeleted == false)
+            .Select((ss, s) => s.UserId)
+            .ToListAsync();
+
+        var students = userIds.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToList();
+        var tasks = NotificationTaskHelper.BuildScheduleTasks(schedule, students, now);
+
+        if (tasks.Count > 0)
+        {
+            await _notificationTaskRepo.Insertable(tasks).ExecuteCommandAsync();
+        }
+    }
+
+    internal static string GenerateScheduleNo() => $"SCH{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+}

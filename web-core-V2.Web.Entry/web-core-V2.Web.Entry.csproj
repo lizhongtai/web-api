@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+	<PropertyGroup>
+		<SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
+		<PublishReadyToRunComposite>true</PublishReadyToRunComposite>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\web-core-V2.Web.Core\web-core-V2.Web.Core.csproj" />
+	</ItemGroup>
+
+</Project>

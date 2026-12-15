@@ -1,0 +1,21 @@
+# .NET build & IDE artifacts
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+*.log
+logs/
+wwwroot/uploads/
+
+# Generated XML docs
+web-core-V2.*.xml
+web_core_V2.*.xml
+
+# Local secrets (never commit real keys)
+appsettings.Local.json
+appsettings.Production.json
+.env
+.env.*
+!.env.example

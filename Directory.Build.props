@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- 移除 NU1902/NU1903 屏蔽，确保 NuGet 中高危安全漏洞警告可见 -->
+    <NoWarn>1701;1702;1591;CS8618</NoWarn>
+  </PropertyGroup>
+</Project>

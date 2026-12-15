@@ -1,0 +1,12 @@
+global using Furion;
+global using Furion.DependencyInjection;
+global using Microsoft.AspNetCore.Hosting;
+global using Microsoft.AspNetCore.Http;
+global using Microsoft.Extensions.Configuration;
+global using Microsoft.Extensions.DependencyInjection;
+global using Microsoft.Extensions.Hosting;
+global using Microsoft.Extensions.Logging;
+global using Microsoft.Extensions.Options;
+global using SqlSugar;
+global using web_core_V2.Core.Infrastructure.Repositories;
+global using web_core_V2.Core.Common;

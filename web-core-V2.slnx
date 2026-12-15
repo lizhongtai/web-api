@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="web-core-V2.Application/web-core-V2.Application.csproj" />
+  <Project Path="web-core-V2.Core/web-core-V2.Core.csproj" />
+  <Project Path="web-core-V2.Web.Core/web-core-V2.Web.Core.csproj" />
+  <Project Path="web-core-V2.Web.Entry/web-core-V2.Web.Entry.csproj" />
+</Solution>
