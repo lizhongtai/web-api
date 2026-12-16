@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using web_core_V2.Core.Common.Exceptions;
 using web_core_V2.Core.Domain.Constants;
@@ -154,14 +155,20 @@ public sealed class WeChatService : IWeChatService
         }
 
         var client = _httpClientFactory.CreateClient(nameof(WeChatService));
-        using var response = await client.PostAsJsonAsync(
+        // 微信接口网关拒绝 .NET PostAsJsonAsync 默认的 chunked 传输（缺 Content-Length 会直接返回 HTTP 412），必须使用 StringContent 显式携带 Content-Length
+        using var body = new StringContent(
+            JsonSerializer.Serialize(new { code = phoneCode.Trim() }),
+            Encoding.UTF8,
+            "application/json");
+        using var response = await client.PostAsync(
             string.Format(GetPhoneNumberUrl, Uri.EscapeDataString(accessToken)),
-            new { code = phoneCode.Trim() },
+            body,
             cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
-            _logger.LogWarning("获取微信手机号 HTTP 失败 status={Status}", response.StatusCode);
+            var errBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            _logger.LogWarning("获取微信手机号 HTTP 失败 status={Status} body={Body}", response.StatusCode, errBody);
             throw new BusinessException(ErrorCode.WeChatError, "获取微信手机号失败，请重试");
         }
 
@@ -210,9 +217,13 @@ public sealed class WeChatService : IWeChatService
             data
         };
 
-        using var response = await client.PostAsJsonAsync(
+        using var subBody = new StringContent(
+            JsonSerializer.Serialize(payload),
+            Encoding.UTF8,
+            "application/json");
+        using var response = await client.PostAsync(
             string.Format(SubscribeSendUrl, Uri.EscapeDataString(accessToken)),
-            payload,
+            subBody,
             cancellationToken);
 
         if (!response.IsSuccessStatusCode)
