@@ -544,39 +544,21 @@ public sealed class StudentAppService : IStudentAppService, IDynamicApiControlle
             return entity.UserId.Value;
         }
 
-        // 未绑定：按手机号找可复用账号——避免影子账号（登录命中旧号，昵称永远不同步）
-        var existing = await _sysUserRepo.AsQueryable()
-            .Where(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile)
-            .OrderBy(x => x.Id)
-            .FirstAsync();
-
-        if (existing is not null)
+        // 未绑定：严禁重复使用已存在的手机号（同租户下手机号全局唯一）
+        var existingUser = await _sysUserRepo.AsQueryable()
+            .AnyAsync(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile);
+        if (existingUser)
         {
-            if (existing.UserType != (int)UserType.Student)
-            {
-                throw BusinessException.Param("该手机号已被家长/教师账号占用，不能作为学生登录账号");
-            }
+            throw BusinessException.Param("该手机号已被其他账号使用，不能重复录入");
+        }
 
-            var boundToOther = await _studentRepo.AsQueryable()
-                .AnyAsync(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
-                               x.UserId == existing.Id && x.Id != entity.Id);
-            if (boundToOther)
-            {
-                throw BusinessException.Param("该手机号已绑定其他学生");
-            }
-
-            if (existing.Nickname != entity.RealName || existing.Status != (int)CommonStatus.Enabled)
-            {
-                existing.Nickname = entity.RealName;
-                existing.Status = (int)CommonStatus.Enabled;
-                CurrentUser.FillUpdate(existing, CurrentUser.UserId);
-                await _sysUserRepo.Updateable(existing)
-                    .UpdateColumns(x => new { x.Nickname, x.Status, x.UpdatedTime, x.UpdatedUserId })
-                    .ExecuteCommandAsync();
-            }
-
-            await EnsureStudentRoleAsync(existing.Id, now);
-            return existing.Id;
+        var existingStudent = await _studentRepo.AsQueryable()
+            .Where(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile)
+            .WhereIF(entity.Id > 0, x => x.Id != entity.Id)
+            .AnyAsync();
+        if (existingStudent)
+        {
+            throw BusinessException.Param("该手机号已被其他学生使用，不能重复录入");
         }
 
         // 新建登录账号（默认密码与全系统种子一致）

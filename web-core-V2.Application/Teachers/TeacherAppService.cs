@@ -156,8 +156,17 @@ public sealed class TeacherAppService : ITeacherAppService, IDynamicApiControlle
     [RequireMenu("teachers")]
     public async Task<long> CreateAsync([FromBody] TeacherInput input)
     {
-
         var now = DateTime.UtcNow;
+        var mobile = input.Mobile?.Trim();
+        if (!string.IsNullOrWhiteSpace(mobile))
+        {
+            if (!global::System.Text.RegularExpressions.Regex.IsMatch(mobile, @"^1\d{10}$"))
+            {
+                throw BusinessException.Param("老师手机号格式不正确");
+            }
+
+            await EnsureMobileUniqueAsync(mobile, excludeTeacherId: null, excludeUserId: input.UserId);
+        }
 
         long userId = input.UserId ?? 0;
         if (userId == 0)
@@ -166,7 +175,7 @@ public sealed class TeacherAppService : ITeacherAppService, IDynamicApiControlle
             {
                 TenantId = CurrentUser.TenantId,
                 Nickname = input.RealName,
-                Mobile = input.Mobile,
+                Mobile = mobile,
                 UserType = (int)UserType.Teacher,
                 PasswordHash = Auth.AuthAppService.Hash(AppConstants.DefaultPassword),
                 Status = (int)CommonStatus.Enabled,
@@ -197,7 +206,7 @@ public sealed class TeacherAppService : ITeacherAppService, IDynamicApiControlle
             RealName = input.RealName,
             Gender = input.Gender,
             Birthday = input.Birthday,
-            Mobile = input.Mobile,
+            Mobile = mobile,
             Introduction = input.Introduction,
             DefaultDuration = input.DefaultDuration,
             Status = input.Status
@@ -223,17 +232,68 @@ public sealed class TeacherAppService : ITeacherAppService, IDynamicApiControlle
             throw BusinessException.Forbidden("无权修改其他老师资料");
         }
 
+        var mobile = input.Mobile?.Trim();
+        if (!string.IsNullOrWhiteSpace(mobile))
+        {
+            if (!global::System.Text.RegularExpressions.Regex.IsMatch(mobile, @"^1\d{10}$"))
+            {
+                throw BusinessException.Param("老师手机号格式不正确");
+            }
+
+            await EnsureMobileUniqueAsync(mobile, excludeTeacherId: id, excludeUserId: entity.UserId);
+        }
+
         entity.RealName = input.RealName;
         entity.Gender = input.Gender;
         entity.Birthday = input.Birthday;
-        entity.Mobile = input.Mobile;
+        entity.Mobile = mobile;
         entity.Introduction = input.Introduction;
         entity.DefaultDuration = input.DefaultDuration;
         entity.Status = input.Status;
         CurrentUser.FillUpdate(entity, CurrentUser.UserId);
 
         await _teacherRepo.Updateable(entity).ExecuteCommandAsync();
-            return id;
+
+        if (entity.UserId > 0)
+        {
+            var boundUser = await _sysUserRepo.AsQueryable()
+                .Where(x => x.Id == entity.UserId && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+                .FirstAsync();
+            if (boundUser is not null && !AppConstants.IsBuiltInAdmin(boundUser.Nickname, boundUser.Mobile) &&
+                (boundUser.Mobile != mobile || boundUser.Nickname != input.RealName))
+            {
+                boundUser.Mobile = mobile;
+                boundUser.Nickname = input.RealName;
+                CurrentUser.FillUpdate(boundUser, CurrentUser.UserId);
+                await _sysUserRepo.Updateable(boundUser)
+                    .UpdateColumns(x => new { x.Mobile, x.Nickname, x.UpdatedTime, x.UpdatedUserId })
+                    .ExecuteCommandAsync();
+            }
+        }
+
+        return id;
+    }
+
+    private async Task EnsureMobileUniqueAsync(string mobile, long? excludeTeacherId, long? excludeUserId)
+    {
+        var tid = CurrentUser.TenantId;
+        var userExists = await _sysUserRepo.AsQueryable()
+            .Where(x => x.TenantId == tid && x.IsDeleted == false && x.Mobile == mobile)
+            .WhereIF(excludeUserId.HasValue && excludeUserId.Value > 0, x => x.Id != excludeUserId!.Value)
+            .AnyAsync();
+        if (userExists)
+        {
+            throw BusinessException.Param("该手机号已被其他账号使用，不能重复录入");
+        }
+
+        var teacherExists = await _teacherRepo.AsQueryable()
+            .Where(x => x.TenantId == tid && x.IsDeleted == false && x.Mobile == mobile)
+            .WhereIF(excludeTeacherId.HasValue, x => x.Id != excludeTeacherId!.Value)
+            .AnyAsync();
+        if (teacherExists)
+        {
+            throw BusinessException.Param("该手机号已被其他老师使用，不能重复录入");
+        }
     }
 
     [Route("/api/teachers/{id:long}")]

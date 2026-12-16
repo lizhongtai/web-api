@@ -24,6 +24,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
     private readonly IRepository<SysRole> _sysRoleRepo;
     private readonly IRepository<SysRoleMenu> _sysRoleMenuRepo;
     private readonly IRepository<SysRolePermission> _sysRolePermissionRepo;
+    private readonly IRepository<SysTenant> _sysTenantRepo;
     private readonly IRepository<SysUser> _sysUserRepo;
     private readonly IRepository<SysUserRole> _sysUserRoleRepo;
 
@@ -33,6 +34,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         IRepository<SysRole> sysRoleRepo,
         IRepository<SysRoleMenu> sysRoleMenuRepo,
         IRepository<SysRolePermission> sysRolePermissionRepo,
+        IRepository<SysTenant> sysTenantRepo,
         IRepository<SysUser> sysUserRepo,
         IRepository<SysUserRole> sysUserRoleRepo)
     {
@@ -41,6 +43,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         _sysRoleRepo = sysRoleRepo;
         _sysRoleMenuRepo = sysRoleMenuRepo;
         _sysRolePermissionRepo = sysRolePermissionRepo;
+        _sysTenantRepo = sysTenantRepo;
         _sysUserRepo = sysUserRepo;
         _sysUserRoleRepo = sysUserRoleRepo;
 
@@ -80,15 +83,51 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         if (items.Count > 0)
         {
             var userIds = items.Select(x => x.Id).ToList();
+            var db = _sysUserRepo.AsSugarClient();
+            var tid = CurrentUser.TenantId;
+
             var roles = await _sysUserRoleRepo.AsQueryable()
                 .InnerJoin<SysRole>((ur, r) => ur.RoleId == r.Id)
                 .Where((ur, r) => userIds.Contains(ur.UserId))
                 .Select((ur, r) => new { ur.UserId, r.RoleCode })
                 .ToListAsync();
 
+            // 批量关联老师与学生档案补齐真实性别（1=男，2=女），家长按默认称谓推断性别
+            var teacherGenders = await db.Queryable<Teacher>()
+                .Where(t => t.TenantId == tid && t.IsDeleted == false && userIds.Contains(t.UserId) && t.Gender > 0)
+                .Select(t => new { t.UserId, t.Gender })
+                .ToListAsync();
+            var studentGenders = await db.Queryable<Student>()
+                .Where(s => s.TenantId == tid && s.IsDeleted == false && s.UserId != null && userIds.Contains(s.UserId.Value) && s.Gender > 0)
+                .Select(s => new { UserId = s.UserId!.Value, s.Gender })
+                .ToListAsync();
+
+            var teacherGenderMap = teacherGenders.GroupBy(x => x.UserId).ToDictionary(g => g.Key, g => g.First().Gender);
+            var studentGenderMap = studentGenders.GroupBy(x => x.UserId).ToDictionary(g => g.Key, g => g.First().Gender);
+
             foreach (var item in items)
             {
                 item.Roles = roles.Where(x => x.UserId == item.Id).Select(x => x.RoleCode).ToList();
+                if (teacherGenderMap.TryGetValue(item.Id, out var tg))
+                {
+                    item.Gender = tg;
+                }
+                else if (studentGenderMap.TryGetValue(item.Id, out var sg))
+                {
+                    item.Gender = sg;
+                }
+                else if (!string.IsNullOrWhiteSpace(item.RelationDefault))
+                {
+                    var rel = item.RelationDefault.Trim();
+                    if (rel.Contains('母') || rel.Contains('妈') || rel.Contains('奶') || rel.Contains('姥') || rel.Contains('姨') || rel.Contains('姐') || rel.Contains('姑') || rel.Contains('女'))
+                    {
+                        item.Gender = 2;
+                    }
+                    else if (rel.Contains('父') || rel.Contains('爸') || rel.Contains('爷') || rel.Contains('公') || rel.Contains('叔') || rel.Contains('伯') || rel.Contains('舅') || rel.Contains('哥') || rel.Contains('男'))
+                    {
+                        item.Gender = 1;
+                    }
+                }
             }
         }
 
@@ -649,4 +688,170 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
 
     /// <summary>「已显式配置但一个菜单都不给」的哨兵编码（非合法菜单，解析时天然被过滤）</summary>
     private const string SentinelMenuCode = "__none__";
+
+    #region 所属机构（租户）维护
+
+    /// <summary>获取当前登录账号所属机构详情</summary>
+    [Route("/api/system/tenant")]
+    [HttpGet]
+    [RequireMenu("system.tenants")]
+    public async Task<TenantDto> GetCurrentTenantAsync()
+    {
+        var tenant = await _sysTenantRepo.AsQueryable()
+            .Where(x => x.Id == CurrentUser.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("当前所属机构不存在");
+
+        return ToTenantDto(tenant);
+    }
+
+    /// <summary>修改当前登录账号所属机构信息（名称 / 联系人 / 联系电话）</summary>
+    [Route("/api/system/tenant")]
+    [HttpPut]
+    [RequireMenu("system.tenants")]
+    [OperationLog("System", "UpdateCurrentTenant")]
+    public async Task<TenantDto> UpdateCurrentTenantAsync([FromBody] TenantInput input)
+    {
+        var tenant = await _sysTenantRepo.AsQueryable()
+            .Where(x => x.Id == CurrentUser.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("当前所属机构不存在");
+
+        var name = input.TenantName.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw BusinessException.Param("机构名称不能为空");
+        }
+
+        tenant.TenantName = name;
+        tenant.ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? null : input.ContactName.Trim();
+        tenant.ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? null : input.ContactPhone.Trim();
+        CurrentUser.FillUpdate(tenant, CurrentUser.UserId);
+
+        await _sysTenantRepo.Updateable(tenant)
+            .UpdateColumns(x => new { x.TenantName, x.ContactName, x.ContactPhone, x.UpdatedTime, x.UpdatedUserId })
+            .ExecuteCommandAsync();
+
+        return ToTenantDto(tenant);
+    }
+
+    /// <summary>机构列表：超级管理员看全部机构，普通机构管理员仅看本机构</summary>
+    [Route("/api/system/tenants")]
+    [HttpGet]
+    [RequireMenu("system.tenants")]
+    public async Task<List<TenantDto>> GetTenantsAsync([FromQuery] string? keyword = null)
+    {
+        var kw = keyword?.Trim();
+        var stmt = _sysTenantRepo.AsQueryable()
+            .Where(x => x.IsDeleted == false)
+            .WhereIF(!CurrentUser.IsSuperAdmin, x => x.Id == CurrentUser.TenantId)
+            .WhereIF(!string.IsNullOrWhiteSpace(kw), x =>
+                x.TenantName.Contains(kw!) ||
+                x.TenantCode.Contains(kw!) ||
+                (x.ContactName != null && x.ContactName.Contains(kw!)) ||
+                (x.ContactPhone != null && x.ContactPhone.Contains(kw!)));
+
+        var rows = await stmt.OrderBy(x => x.Id).ToListAsync();
+        return rows.Select(ToTenantDto).ToList();
+    }
+
+    /// <summary>新增机构（仅超级管理员）</summary>
+    [Route("/api/system/tenants")]
+    [HttpPost]
+    [RequireMenu("system.tenants")]
+    [OperationLog("System", "CreateTenant")]
+    public async Task<long> CreateTenantAsync([FromBody] TenantInput input)
+    {
+        CurrentUser.RequireSuperAdmin();
+
+        var name = input.TenantName.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw BusinessException.Param("机构名称不能为空");
+        }
+
+        var code = string.IsNullOrWhiteSpace(input.TenantCode)
+            ? $"ORG{DateTime.UtcNow:yyyyMMddHHmmss}"
+            : input.TenantCode.Trim().ToUpperInvariant();
+
+        var exists = await _sysTenantRepo.AsQueryable()
+            .AnyAsync(x => x.IsDeleted == false && (x.TenantCode == code || x.TenantName == name));
+        if (exists)
+        {
+            throw BusinessException.Param("机构编码或机构名称已存在");
+        }
+
+        var entity = new SysTenant
+        {
+            TenantCode = code,
+            TenantName = name,
+            ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? null : input.ContactName.Trim(),
+            ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? null : input.ContactPhone.Trim(),
+            Status = input.Status,
+            ExpireTime = input.ExpireTime ?? DateTime.UtcNow.AddYears(5)
+        };
+        CurrentUser.FillCreate(entity, CurrentUser.TenantId, CurrentUser.UserId);
+        return await _sysTenantRepo.Insertable(entity).ExecuteReturnBigIdentityAsync();
+    }
+
+    /// <summary>编辑机构信息（非超管仅允许编辑当前所属机构）</summary>
+    [Route("/api/system/tenants/{id:long}")]
+    [HttpPut]
+    [RequireMenu("system.tenants")]
+    [OperationLog("System", "UpdateTenant")]
+    public async Task<long> UpdateTenantAsync(long id, [FromBody] TenantInput input)
+    {
+        if (!CurrentUser.IsSuperAdmin && id != CurrentUser.TenantId)
+        {
+            throw BusinessException.Forbidden("无权修改其他机构信息");
+        }
+
+        var tenant = await _sysTenantRepo.AsQueryable()
+            .Where(x => x.Id == id && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("机构不存在");
+
+        var name = input.TenantName.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw BusinessException.Param("机构名称不能为空");
+        }
+
+        var dupName = await _sysTenantRepo.AsQueryable()
+            .AnyAsync(x => x.IsDeleted == false && x.TenantName == name && x.Id != id);
+        if (dupName)
+        {
+            throw BusinessException.Param("该机构名称已存在");
+        }
+
+        tenant.TenantName = name;
+        tenant.ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? null : input.ContactName.Trim();
+        tenant.ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? null : input.ContactPhone.Trim();
+        if (CurrentUser.IsSuperAdmin)
+        {
+            tenant.Status = input.Status;
+            if (input.ExpireTime.HasValue)
+            {
+                tenant.ExpireTime = input.ExpireTime.Value;
+            }
+        }
+        CurrentUser.FillUpdate(tenant, CurrentUser.UserId);
+
+        await _sysTenantRepo.Updateable(tenant)
+            .UpdateColumns(x => new { x.TenantName, x.ContactName, x.ContactPhone, x.Status, x.ExpireTime, x.UpdatedTime, x.UpdatedUserId })
+            .ExecuteCommandAsync();
+
+        return id;
+    }
+
+    private static TenantDto ToTenantDto(SysTenant t) => new()
+    {
+        Id = t.Id,
+        TenantCode = t.TenantCode,
+        TenantName = t.TenantName,
+        ContactName = t.ContactName,
+        ContactPhone = t.ContactPhone,
+        Status = t.Status,
+        ExpireTime = t.ExpireTime,
+        CreatedTime = t.CreatedTime
+    };
+
+    #endregion
 }

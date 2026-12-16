@@ -52,6 +52,9 @@ public sealed class UserListDto
 
     public DateTime CreatedTime { get; set; }
 
+    /// <summary>性别（1=男，2=女；由关联老师/学生档案或家长称谓推断，用于前端区分头像颜色）</summary>
+    public int? Gender { get; set; }
+
     /// <summary>家长档案默认关系（父亲/母亲），仅 UserType=Parent 有值</summary>
     public string? RelationDefault { get; set; }
 
@@ -218,4 +221,44 @@ public sealed class JobRunRow
     public string State { get; set; } = "";
     public DateTime? At { get; set; }
     public string? Error { get; set; }
+}
+
+/// <summary>所属机构（租户）信息</summary>
+public sealed class TenantDto
+{
+    public long Id { get; set; }
+
+    public string TenantCode { get; set; } = string.Empty;
+
+    public string TenantName { get; set; } = string.Empty;
+
+    public string? ContactName { get; set; }
+
+    public string? ContactPhone { get; set; }
+
+    public int Status { get; set; }
+
+    public DateTime? ExpireTime { get; set; }
+
+    public DateTime CreatedTime { get; set; }
+}
+
+/// <summary>新增 / 编辑所属机构（租户）入参</summary>
+public sealed class TenantInput
+{
+    public string? TenantCode { get; set; }
+
+    [Required(ErrorMessage = "请输入机构名称")]
+    [StringLength(100, ErrorMessage = "机构名称不能超过 100 字")]
+    public string TenantName { get; set; } = string.Empty;
+
+    [StringLength(50, ErrorMessage = "联系人不能超过 50 字")]
+    public string? ContactName { get; set; }
+
+    [StringLength(30, ErrorMessage = "联系电话不能超过 30 位")]
+    public string? ContactPhone { get; set; }
+
+    public int Status { get; set; } = (int)CommonStatus.Enabled;
+
+    public DateTime? ExpireTime { get; set; }
 }

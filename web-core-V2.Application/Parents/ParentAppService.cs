@@ -154,89 +154,45 @@ public sealed class ParentAppService : IParentAppService, IDynamicApiController,
         {
             if (userId == 0)
             {
-                var existing = await _sysUserRepo.AsQueryable()
-                    .Where(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile)
-                    .OrderBy(x => x.Id)
+                var existingUser = await _sysUserRepo.AsQueryable()
+                    .AnyAsync(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile);
+                if (existingUser)
+                {
+                    throw BusinessException.Param("该手机号已被其他账号使用，不能重复录入");
+                }
+
+                var existingParent = await _parentRepo.AsQueryable()
+                    .AnyAsync(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Mobile == mobile);
+                if (existingParent)
+                {
+                    throw BusinessException.Param("该手机号已被其他家长使用，不能重复录入");
+                }
+
+                var user = new SysUser
+                {
+                    TenantId = CurrentUser.TenantId,
+                    Nickname = input.RealName,
+                    Mobile = mobile,
+                    UserType = (int)UserType.Parent,
+                    PasswordHash = Auth.AuthAppService.Hash(AppConstants.DefaultPassword),
+                    Status = (int)CommonStatus.Enabled,
+                    CreatedTime = now
+                };
+                userId = await _sysUserRepo.Insertable(user).ExecuteReturnBigIdentityAsync();
+
+                var role = await _sysRoleRepo.AsQueryable()
+                    .Where(x => x.TenantId == CurrentUser.TenantId && x.RoleCode == AppConstants.Role.Parent)
                     .FirstAsync();
 
-                if (existing is not null)
+                if (role is not null)
                 {
-                    if (existing.UserType != (int)UserType.Parent)
-                    {
-                        throw BusinessException.Param("该手机号已被非家长账号使用，无法作为家长登录账号");
-                    }
-
-                    var dupParent = await _parentRepo.AsQueryable()
-                        .AnyAsync(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.UserId == existing.Id);
-                    if (dupParent)
-                    {
-                        throw new BusinessException(ErrorCode.AlreadyExists, "该手机号已登记过家长档案");
-                    }
-
-                    userId = existing.Id;
-
-                    if (existing.Nickname != input.RealName || existing.Status != (int)CommonStatus.Enabled)
-                    {
-                        existing.Nickname = input.RealName;
-                        existing.Status = (int)CommonStatus.Enabled;
-                        CurrentUser.FillUpdate(existing, CurrentUser.UserId);
-                        await _sysUserRepo.Updateable(existing)
-                            .UpdateColumns(x => new { x.Nickname, x.Status, x.UpdatedTime, x.UpdatedUserId })
-                            .ExecuteCommandAsync();
-                    }
-
-                    var hasRole = await _sysUserRoleRepo.AsQueryable()
-                        .InnerJoin<SysRole>((ur, r) => ur.RoleId == r.Id)
-                        .Where((ur, r) => ur.UserId == userId && ur.TenantId == CurrentUser.TenantId &&
-                                           r.RoleCode == AppConstants.Role.Parent && r.IsDeleted == false)
-                        .AnyAsync();
-
-                    if (!hasRole)
-                    {
-                        var parentRole = await _sysRoleRepo.AsQueryable()
-                            .Where(x => x.TenantId == CurrentUser.TenantId && x.RoleCode == AppConstants.Role.Parent)
-                            .FirstAsync();
-
-                        if (parentRole is not null)
-                        {
-                            await _sysUserRoleRepo.Insertable(new SysUserRole
-                            {
-                                TenantId = CurrentUser.TenantId,
-                                UserId = userId,
-                                RoleId = parentRole.Id,
-                                CreatedTime = now
-                            }).ExecuteCommandAsync();
-                        }
-                    }
-                }
-                else
-                {
-                    var user = new SysUser
+                    await _sysUserRoleRepo.Insertable(new SysUserRole
                     {
                         TenantId = CurrentUser.TenantId,
-                        Nickname = input.RealName,
-                        Mobile = mobile,
-                        UserType = (int)UserType.Parent,
-                        PasswordHash = Auth.AuthAppService.Hash(AppConstants.DefaultPassword),
-                        Status = (int)CommonStatus.Enabled,
+                        UserId = userId,
+                        RoleId = role.Id,
                         CreatedTime = now
-                    };
-                    userId = await _sysUserRepo.Insertable(user).ExecuteReturnBigIdentityAsync();
-
-                    var role = await _sysRoleRepo.AsQueryable()
-                        .Where(x => x.TenantId == CurrentUser.TenantId && x.RoleCode == AppConstants.Role.Parent)
-                        .FirstAsync();
-
-                    if (role is not null)
-                    {
-                        await _sysUserRoleRepo.Insertable(new SysUserRole
-                        {
-                            TenantId = CurrentUser.TenantId,
-                            UserId = userId,
-                            RoleId = role.Id,
-                            CreatedTime = now
-                        }).ExecuteCommandAsync();
-                    }
+                    }).ExecuteCommandAsync();
                 }
             }
 

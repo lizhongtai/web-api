@@ -55,6 +55,7 @@ public static class MenuCatalog
         new("notices", "通知管理", "/notices", "Bell", GroupContent, "内容与消息", [SuperAdmin, TenantAdmin, Teacher]),
         new("messages", "消息中心", "/messages", "ChatDotRound", GroupContent, "内容与消息", [SuperAdmin, TenantAdmin, Teacher]),
 
+        new("system.tenants", "机构管理", "/system/tenants", "OfficeBuilding", GroupSystem, "系统管理", AdminRoles),
         new("system.users", "用户管理", "/system/users", "Setting", GroupSystem, "系统管理", AdminRoles),
         new("system.roles", "角色管理", "/system/roles", "Key", GroupSystem, "系统管理", AdminRoles),
         new("system.jobs", "任务中心", "/system/jobs", "Clock", GroupSystem, "系统管理", AdminRoles),
