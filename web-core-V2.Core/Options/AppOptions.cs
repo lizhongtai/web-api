@@ -7,7 +7,7 @@ namespace web_core_V2.Core.Options;
 /// </summary>
 public sealed class JwtOptions : IConfigurableOptions
 {
-    public string Issuer { get; set; } = "TeacherHub";
+    public string Issuer { get; set; } = "GLT.TeacherHub";
 
     public string Audience { get; set; } = "TeacherHub.Client";
 
