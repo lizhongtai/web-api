@@ -14,6 +14,8 @@ web-core-V2.*.xml
 web_core_V2.*.xml
 
 # Local secrets (never commit real keys)
+**/appsettings.json
+appsettings.json
 **/appsettings.Development.json
 appsettings.Development.json
 **/appsettings.Local.json
