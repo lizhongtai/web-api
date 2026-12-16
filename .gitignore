@@ -7,8 +7,6 @@ obj/
 *.cache
 *.log
 logs/
-web-core-V2.Web.Entry/appsettings.Development.json/
-web-core-V2.Web.Entry/appsettings.json/
 wwwroot/uploads/
 
 # Generated XML docs
@@ -16,10 +14,10 @@ web-core-V2.*.xml
 web_core_V2.*.xml
 
 # Local secrets (never commit real keys)
+**/appsettings.Development.json
+appsettings.Development.json
+**/appsettings.Local.json
 appsettings.Local.json
-appsettings.Production.json
 .env
 .env.*
 !.env.example
-/web-core-V2.Web.Entry/appsettings.Development.json
-/web-core-V2.Web.Entry/appsettings.json
