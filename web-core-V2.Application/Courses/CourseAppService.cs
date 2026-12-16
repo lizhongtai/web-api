@@ -120,6 +120,7 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
             .ToPageListAsync(query.Page, query.Take, total);
 
         await FillCourseTeachersAsync(list);
+        await FillCourseStudentsAsync(list);
 
         return new PagedResult<CourseListDto>
         {
@@ -492,20 +493,7 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
         }
 
         await FillCourseTeachersAsync([detail]);
-
-        detail.Students = await _courseStudentRepo.AsQueryable()
-            .InnerJoin<Student>((cs, s) => cs.StudentId == s.Id && s.IsDeleted == false)
-            .LeftJoin<StudentCourseAccount>((cs, s, a) =>
-                a.StudentId == cs.StudentId && a.CourseId == cs.CourseId && a.TenantId == CurrentUser.TenantId && a.IsDeleted == false)
-            .Where((cs, s, a) => cs.CourseId == id && cs.TenantId == CurrentUser.TenantId && cs.IsDeleted == false)
-            .Select((cs, s, a) => new CourseStudentDto
-            {
-                StudentId = s.Id,
-                RealName = s.RealName,
-                RemainingHours = a.RemainingHours,
-                Status = cs.Status
-            })
-            .ToListAsync();
+        await FillCourseStudentsAsync([detail]);
 
         return detail;
     }
@@ -570,6 +558,10 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
             if (teacherIds is not null)
             {
                 await SyncCourseTeachersAsync(id, teacherIds);
+            }
+            if (input.StudentHours is { Count: > 0 })
+            {
+                await SyncCourseStudentHoursAsync(id, input.StudentHours);
             }
         });
         if (!tran.IsSuccess)
@@ -1091,6 +1083,133 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
             else if (item.TeacherId > 0 && fallbackMap.TryGetValue(item.TeacherId, out var fb))
             {
                 item.Teachers = [fb];
+            }
+        }
+    }
+
+    /// <summary>批量填充课程列表/详情的在读学员与课时账户摘要（零 N+1 查询）</summary>
+    private async Task FillCourseStudentsAsync(List<CourseListDto> list)
+    {
+        if (list.Count == 0) return;
+        var courseIds = list.Select(x => x.Id).Distinct().ToList();
+
+        var enrolledRows = await _courseStudentRepo.AsQueryable()
+            .InnerJoin<Student>((cs, s) => cs.StudentId == s.Id && s.TenantId == CurrentUser.TenantId && s.IsDeleted == false)
+            .Where((cs, s) => courseIds.Contains(cs.CourseId) && cs.TenantId == CurrentUser.TenantId && cs.IsDeleted == false)
+            .OrderBy((cs, s) => cs.CreatedTime)
+            .Select((cs, s) => new
+            {
+                cs.CourseId,
+                StudentId = s.Id,
+                s.StudentNo,
+                s.RealName,
+                s.Gender,
+                s.Grade,
+                s.Mobile,
+                cs.Status
+            })
+            .ToListAsync();
+
+        if (enrolledRows.Count == 0)
+        {
+            foreach (var item in list) item.Students = [];
+            return;
+        }
+
+        var accountRows = await _studentCourseAccountRepo.AsQueryable()
+            .Where(a => courseIds.Contains(a.CourseId) && a.TenantId == CurrentUser.TenantId && a.IsDeleted == false)
+            .Select(a => new { a.CourseId, a.StudentId, a.TotalHours, a.UsedHours, a.RemainingHours })
+            .ToListAsync();
+
+        var accMap = accountRows
+            .GroupBy(a => (a.CourseId, a.StudentId))
+            .ToDictionary(
+                g => g.Key,
+                g => (
+                    Total: Math.Round(g.Sum(x => x.TotalHours), 2),
+                    Used: Math.Round(g.Sum(x => x.UsedHours), 2),
+                    Rem: Math.Round(g.Sum(x => x.RemainingHours), 2)
+                ));
+
+        var byCourse = enrolledRows
+            .GroupBy(x => x.CourseId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.GroupBy(s => s.StudentId).Select(sg =>
+                {
+                    var s = sg.First();
+                    accMap.TryGetValue((s.CourseId, s.StudentId), out var acc);
+                    return new CourseStudentDto
+                    {
+                        StudentId = s.StudentId,
+                        StudentNo = s.StudentNo ?? string.Empty,
+                        RealName = s.RealName ?? string.Empty,
+                        Gender = s.Gender,
+                        Grade = s.Grade,
+                        Mobile = s.Mobile,
+                        TotalHours = acc.Total,
+                        UsedHours = acc.Used,
+                        RemainingHours = acc.Rem,
+                        Status = s.Status
+                    };
+                }).ToList());
+
+        foreach (var item in list)
+        {
+            item.Students = byCourse.TryGetValue(item.Id, out var students) ? students : [];
+            item.StudentCount = item.Students.Count;
+        }
+    }
+
+    /// <summary>编辑课程时批量调整在读学员剩余课时（同步维护总购课课时恒等，未开户且目标课时 > 0 时自动开户）</summary>
+    private async Task SyncCourseStudentHoursAsync(long courseId, List<CourseStudentHoursPatch> patches)
+    {
+        var enrolledStudentIds = (await _courseStudentRepo.AsQueryable()
+            .Where(x => x.CourseId == courseId && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+            .Select(x => x.StudentId)
+            .ToListAsync()).ToHashSet();
+
+        foreach (var patch in patches.GroupBy(x => x.StudentId).Select(g => g.Last()))
+        {
+            if (patch.StudentId <= 0 || !enrolledStudentIds.Contains(patch.StudentId)) continue;
+            if (patch.RemainingHours < 0)
+            {
+                throw BusinessException.Param("学员剩余课时不能小于 0");
+            }
+
+            var targetRem = Math.Round(patch.RemainingHours, 2);
+            var existing = await _studentCourseAccountRepo.AsQueryable()
+                .Where(a => a.CourseId == courseId && a.StudentId == patch.StudentId && a.TenantId == CurrentUser.TenantId && a.IsDeleted == false)
+                .OrderBy(a => a.Id)
+                .FirstAsync();
+
+            if (existing is not null)
+            {
+                if (existing.RemainingHours == targetRem) continue;
+                var delta = targetRem - existing.RemainingHours;
+                existing.RemainingHours = targetRem;
+                var adjustedTotal = existing.TotalHours + delta;
+                existing.TotalHours = Math.Max(existing.UsedHours + targetRem, Math.Max(0m, adjustedTotal));
+                existing.Status = (int)CommonStatus.Enabled;
+                CurrentUser.FillUpdate(existing, CurrentUser.UserId);
+                await _studentCourseAccountRepo.Updateable(existing)
+                    .UpdateColumns(a => new { a.TotalHours, a.RemainingHours, a.Status, a.UpdatedTime, a.UpdatedUserId })
+                    .ExecuteCommandAsync();
+            }
+            else if (targetRem > 0)
+            {
+                var account = new StudentCourseAccount
+                {
+                    StudentId = patch.StudentId,
+                    CourseId = courseId,
+                    TotalHours = targetRem,
+                    UsedHours = 0,
+                    FrozenHours = 0,
+                    RemainingHours = targetRem,
+                    Status = (int)CommonStatus.Enabled
+                };
+                CurrentUser.FillCreate(account, CurrentUser.TenantId, CurrentUser.UserId);
+                await _studentCourseAccountRepo.Insertable(account).ExecuteCommandAsync();
             }
         }
     }

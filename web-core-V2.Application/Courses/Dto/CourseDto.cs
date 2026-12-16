@@ -86,25 +86,46 @@ public class CourseListDto
     /// <summary>本课程剩余课时 <= 3 的学员人数</summary>
     public int LowHoursStudentCount { get; set; }
 
+    /// <summary>本课程在读学员摘要（含剩余/总课时与联系方式，供列表头像与名片弹窗展示）</summary>
+    public List<CourseStudentDto> Students { get; set; } = [];
+
     public DateTime CreatedTime { get; set; }
 }
 
 public sealed class CourseDetailDto : CourseListDto
 {
     public string? Description { get; set; }
-
-    public List<CourseStudentDto> Students { get; set; } = [];
 }
 
 public sealed class CourseStudentDto
 {
     public long StudentId { get; set; }
 
+    public string StudentNo { get; set; } = string.Empty;
+
     public string RealName { get; set; } = string.Empty;
+
+    public int Gender { get; set; }
+
+    public string? Grade { get; set; }
+
+    public string? Mobile { get; set; }
+
+    public decimal TotalHours { get; set; }
+
+    public decimal UsedHours { get; set; }
 
     public decimal RemainingHours { get; set; }
 
     public int Status { get; set; }
+}
+
+public sealed class CourseStudentHoursPatch
+{
+    public long StudentId { get; set; }
+
+    /// <summary>调整后的目标剩余课时（需 >= 0）</summary>
+    public decimal RemainingHours { get; set; }
 }
 
 public sealed class CourseInput
@@ -133,6 +154,9 @@ public sealed class CourseInput
     public string? Description { get; set; }
 
     public int Status { get; set; } = 1;
+
+    /// <summary>编辑课程时可选同步调整在读学员的剩余课时</summary>
+    public List<CourseStudentHoursPatch>? StudentHours { get; set; }
 }
 
 public sealed class CourseStudentInput
