@@ -8,8 +8,19 @@ public static class AppConstants
     /// <summary>默认租户，单老师 MVP 阶段只有一个工作室</summary>
     public const long DefaultTenantId = 1;
 
-    /// <summary>默认密码（演示用，正式环境使用微信登录）</summary>
-    public const string DefaultPassword = "TeacherHub@2026";
+    /// <summary>新建普通用户的默认密码</summary>
+    public const string DefaultPassword = "glt@2026";
+
+    /// <summary>系统内置唯一初始管理员账号名（不允许改密码、不允许删除）</summary>
+    public const string AdminAccount = "admin";
+
+    /// <summary>系统内置管理员默认密码</summary>
+    public const string AdminDefaultPassword = "admin@123qwe";
+
+    /// <summary>判断是否为系统内置受保护的 admin 账号</summary>
+    public static bool IsBuiltInAdmin(string? nickname, string? mobile) =>
+        string.Equals(nickname?.Trim(), AdminAccount, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(mobile?.Trim(), AdminAccount, StringComparison.OrdinalIgnoreCase);
 
     public static class Role
     {

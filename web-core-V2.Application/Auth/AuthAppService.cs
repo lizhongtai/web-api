@@ -377,6 +377,12 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
 
         if (!string.IsNullOrWhiteSpace(nickname))
         {
+            if (AppConstants.IsBuiltInAdmin(user.Nickname, user.Mobile) &&
+                !string.Equals(nickname, AppConstants.AdminAccount, StringComparison.OrdinalIgnoreCase))
+            {
+                throw BusinessException.Forbidden("内置管理员账号 admin 不允许修改名称");
+            }
+
             user.Nickname = nickname;
         }
 
@@ -412,6 +418,11 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         var user = await _sysUserRepo.AsQueryable()
             .Where(x => x.Id == CurrentUser.UserId && x.IsDeleted == false)
             .FirstAsync() ?? throw BusinessException.Unauthorized();
+
+        if (AppConstants.IsBuiltInAdmin(user.Nickname, user.Mobile))
+        {
+            throw BusinessException.Forbidden("内置管理员账号 admin 不允许修改密码");
+        }
 
         if (!PasswordHasher.Verify(input.OldPassword, user.PasswordHash))
         {

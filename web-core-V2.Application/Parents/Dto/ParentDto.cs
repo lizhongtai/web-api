@@ -54,7 +54,7 @@ public sealed class ParentInput
     public string RealName { get; set; } = string.Empty;
 
     /// <summary>
-    /// 手机号：新建家长账号时**必填**——它同时是小程序登录账号（账号=手机号，默认密码 TeacherHub@2026）。
+    /// 手机号：新建家长账号时**必填**——它同时是小程序登录账号（账号=手机号，默认密码 glt@2026）。
     /// 留空会导致「家长创建了却登不进小程序」（2026-10-15 实际踩坑）。
     /// 仅当显式指定 UserId（绑定已有账号）时才允许为空。
     /// </summary>

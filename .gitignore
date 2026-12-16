@@ -7,6 +7,8 @@ obj/
 *.cache
 *.log
 logs/
+web-core-V2.Web.Entry/appsettings.Development.json/
+web-core-V2.Web.Entry/appsettings.json/
 wwwroot/uploads/
 
 # Generated XML docs
@@ -19,3 +21,5 @@ appsettings.Production.json
 .env
 .env.*
 !.env.example
+/web-core-V2.Web.Entry/appsettings.Development.json
+/web-core-V2.Web.Entry/appsettings.json

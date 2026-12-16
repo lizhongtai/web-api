@@ -112,6 +112,11 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
     [OperationLog("System", "CreateUser")]
     public async Task<long> CreateUserAsync([FromBody] SysUserInput input)
     {
+        if (AppConstants.IsBuiltInAdmin(input.Nickname, input.Mobile))
+        {
+            throw BusinessException.Param("admin 为系统内置保留账号，不能重复创建");
+        }
+
         if (!CurrentUser.IsSuperAdmin && (UserType)input.UserType == UserType.SuperAdmin)
         {
             throw BusinessException.Forbidden("仅超级管理员可创建超级管理员账号");
@@ -154,6 +159,16 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         var user = await _sysUserRepo.AsQueryable()
             .Where(x => x.Id == id && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
             .FirstAsync() ?? throw BusinessException.NotFound("用户不存在");
+
+        if (AppConstants.IsBuiltInAdmin(user.Nickname, user.Mobile))
+        {
+            throw BusinessException.Forbidden("内置管理员账号 admin 不允许修改或停用");
+        }
+
+        if (AppConstants.IsBuiltInAdmin(input.Nickname, input.Mobile))
+        {
+            throw BusinessException.Param("admin 为系统内置保留账号，不允许占用");
+        }
 
         if (!CurrentUser.IsSuperAdmin &&
             ((UserType)user.UserType == UserType.SuperAdmin || (UserType)input.UserType == UserType.SuperAdmin))
@@ -364,6 +379,11 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
             .Where(x => x.Id == userId && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
             .FirstAsync() ?? throw BusinessException.NotFound("用户不存在");
 
+        if (AppConstants.IsBuiltInAdmin(user.Nickname, user.Mobile))
+        {
+            throw BusinessException.Forbidden("内置管理员账号 admin 的角色受系统保护，不允许变更");
+        }
+
         if (!CurrentUser.IsSuperAdmin && (UserType)user.UserType == UserType.SuperAdmin)
         {
             throw BusinessException.Forbidden("无权修改超级管理员的角色");
@@ -413,6 +433,36 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
             throw tran.ErrorException ?? BusinessException.Internal("分配角色失败");
         }
 
+        return true;
+    }
+
+    /// <summary>删除用户（软删；内置管理员 admin 禁止删除）</summary>
+    [Route("/api/system/users/{id:long}")]
+    [RequireMenu("system.users")]
+    [HttpDelete]
+    [OperationLog("System", "DeleteUser")]
+    public async Task<bool> DeleteUserAsync(long id)
+    {
+        var user = await _sysUserRepo.AsQueryable()
+            .Where(x => x.Id == id && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("用户不存在");
+
+        if (AppConstants.IsBuiltInAdmin(user.Nickname, user.Mobile))
+        {
+            throw BusinessException.Forbidden("内置管理员账号 admin 不允许删除");
+        }
+
+        if (!CurrentUser.IsSuperAdmin && (UserType)user.UserType == UserType.SuperAdmin)
+        {
+            throw BusinessException.Forbidden("仅超级管理员可删除超级管理员账号");
+        }
+
+        user.IsDeleted = true;
+        user.Status = (int)CommonStatus.Disabled;
+        CurrentUser.FillUpdate(user, CurrentUser.UserId);
+        await _sysUserRepo.Updateable(user)
+            .UpdateColumns(x => new { x.IsDeleted, x.Status, x.UpdatedTime, x.UpdatedUserId })
+            .ExecuteCommandAsync();
         return true;
     }
 
