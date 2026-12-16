@@ -566,15 +566,18 @@ public sealed class PointAppService : IPointAppService, IDynamicApiController, I
 
         if (!CurrentUser.IsAdmin && CurrentUser.GetTeacherId() is { } teacherId)
         {
+            var coCourseIds = await _studentRepo.AsSugarClient().Queryable<CourseTeacher>()
+                .Where(ct => ct.TenantId == CurrentUser.TenantId && ct.TeacherId == teacherId && ct.IsDeleted == false)
+                .Select(ct => ct.CourseId)
+                .Distinct()
+                .ToListAsync();
+
             studentQuery = studentQuery.Where(x =>
                 x.CreatedUserId == CurrentUser.UserId
                 || SqlFunc.Subqueryable<CourseStudent>()
                     .InnerJoin<Course>((cs, c) => cs.CourseId == c.Id)
                     .Where((cs, c) => cs.StudentId == x.Id && cs.IsDeleted == false && c.IsDeleted == false &&
-                        (c.TeacherId == teacherId ||
-                         SqlFunc.Subqueryable<CourseTeacher>()
-                             .Where(ct => ct.CourseId == c.Id && ct.TeacherId == teacherId && ct.IsDeleted == false)
-                             .Any()))
+                        (c.TeacherId == teacherId || coCourseIds.Contains(c.Id)))
                     .Any()
                 || SqlFunc.Subqueryable<ScheduleStudent>()
                     .InnerJoin<Schedule>((ss, sc) => ss.ScheduleId == sc.Id)

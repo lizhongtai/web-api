@@ -98,15 +98,18 @@ public sealed class StudentAppService : IStudentAppService, IDynamicApiControlle
             var teacherId = CurrentUser.GetTeacherId();
             if (teacherId.HasValue)
             {
+                var coCourseIds = await _studentRepo.AsSugarClient().Queryable<CourseTeacher>()
+                    .Where(ct => ct.TenantId == CurrentUser.TenantId && ct.TeacherId == teacherId.Value && ct.IsDeleted == false)
+                    .Select(ct => ct.CourseId)
+                    .Distinct()
+                    .ToListAsync();
+
                 // 花名册（主讲或副讲课程）∨ 课次（上过该老师的课）∨ 我录入的
                 stmt = stmt.Where(x => x.CreatedUserId == CurrentUser.UserId
                     || SqlFunc.Subqueryable<CourseStudent>()
                         .InnerJoin<Course>((cs, c) => cs.CourseId == c.Id)
                         .Where((cs, c) => cs.StudentId == x.Id && cs.IsDeleted == false && c.IsDeleted == false &&
-                            (c.TeacherId == teacherId.Value ||
-                             SqlFunc.Subqueryable<CourseTeacher>()
-                                 .Where(ct => ct.CourseId == c.Id && ct.TeacherId == teacherId.Value && ct.IsDeleted == false)
-                                 .Any()))
+                            (c.TeacherId == teacherId.Value || coCourseIds.Contains(c.Id)))
                         .Any()
                     || SqlFunc.Subqueryable<ScheduleStudent>()
                         .InnerJoin<Schedule>((ss, sc) => ss.ScheduleId == sc.Id)
@@ -827,15 +830,18 @@ public sealed class StudentAppService : IStudentAppService, IDynamicApiControlle
             && CurrentUser.GetTeacherId().HasValue)
         {
             var teacherId = CurrentUser.GetTeacherId()!.Value;
+            var coCourseIds = await _studentRepo.AsSugarClient().Queryable<CourseTeacher>()
+                .Where(ct => ct.TenantId == CurrentUser.TenantId && ct.TeacherId == teacherId && ct.IsDeleted == false)
+                .Select(ct => ct.CourseId)
+                .Distinct()
+                .ToListAsync();
+
             // 同列表口径：主讲/副讲花名册 ∨ 课次 ∨ 我录入的
             stmt = stmt.Where(x => x.CreatedUserId == CurrentUser.UserId
                 || SqlFunc.Subqueryable<CourseStudent>()
                     .InnerJoin<Course>((cs, c) => cs.CourseId == c.Id)
                     .Where((cs, c) => cs.StudentId == x.Id && cs.IsDeleted == false && c.IsDeleted == false &&
-                        (c.TeacherId == teacherId ||
-                         SqlFunc.Subqueryable<CourseTeacher>()
-                             .Where(ct => ct.CourseId == c.Id && ct.TeacherId == teacherId && ct.IsDeleted == false)
-                             .Any()))
+                        (c.TeacherId == teacherId || coCourseIds.Contains(c.Id)))
                     .Any()
                 || SqlFunc.Subqueryable<ScheduleStudent>()
                     .InnerJoin<Schedule>((ss, sc) => ss.ScheduleId == sc.Id)

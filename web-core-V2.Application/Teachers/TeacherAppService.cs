@@ -67,27 +67,79 @@ public sealed class TeacherAppService : ITeacherAppService, IDynamicApiControlle
                 Introduction = x.Introduction,
                 DefaultDuration = x.DefaultDuration,
                 Status = x.Status,
-                StudentCount = SqlFunc.Subqueryable<Student>()
-                    .Where(s => s.TenantId == CurrentUser.TenantId && s.IsDeleted == false &&
-                        SqlFunc.Subqueryable<CourseStudent>()
-                            .InnerJoin<Course>((cs, c) => cs.CourseId == c.Id)
-                            .Where((cs, c) => cs.StudentId == s.Id && cs.IsDeleted == false && c.IsDeleted == false &&
-                                (c.TeacherId == x.Id ||
-                                 SqlFunc.Subqueryable<CourseTeacher>()
-                                     .Where(ct => ct.CourseId == c.Id && ct.TeacherId == x.Id && ct.IsDeleted == false)
-                                     .Any()))
-                            .Any())
-                    .Count(),
-                CourseCount = SqlFunc.Subqueryable<Course>()
-                    .Where(c => c.TenantId == CurrentUser.TenantId && c.IsDeleted == false &&
-                        (c.TeacherId == x.Id ||
-                         SqlFunc.Subqueryable<CourseTeacher>()
-                             .Where(ct => ct.CourseId == c.Id && ct.TeacherId == x.Id && ct.IsDeleted == false)
-                             .Any()))
-                    .Count(),
                 CreatedTime = x.CreatedTime
             })
             .ToPageListAsync(query.Page, query.Take, total);
+
+        if (items.Count > 0)
+        {
+            var db = _teacherRepo.AsSugarClient();
+            var tenantId = CurrentUser.TenantId;
+            var teacherIds = items.Select(x => x.Id).ToList();
+
+            // 1. 批量查询每位老师主讲或副讲的有效课程集合
+            var primaryCourses = await db.Queryable<Course>()
+                .Where(c => c.TenantId == tenantId && c.IsDeleted == false && teacherIds.Contains(c.TeacherId))
+                .Select(c => new { c.TeacherId, CourseId = c.Id })
+                .ToListAsync();
+
+            var coCourses = await db.Queryable<CourseTeacher>()
+                .InnerJoin<Course>((ct, c) => ct.CourseId == c.Id)
+                .Where((ct, c) => ct.TenantId == tenantId && ct.IsDeleted == false &&
+                                  c.TenantId == tenantId && c.IsDeleted == false &&
+                                  teacherIds.Contains(ct.TeacherId))
+                .Select((ct, c) => new { ct.TeacherId, ct.CourseId })
+                .ToListAsync();
+
+            var teacherCourseMap = teacherIds.ToDictionary(id => id, _ => new HashSet<long>());
+            foreach (var row in primaryCourses)
+            {
+                if (teacherCourseMap.TryGetValue(row.TeacherId, out var set)) set.Add(row.CourseId);
+            }
+            foreach (var row in coCourses)
+            {
+                if (teacherCourseMap.TryGetValue(row.TeacherId, out var set)) set.Add(row.CourseId);
+            }
+
+            // 2. 批量查询这些课程下所有有效在读学员，按老师去重统计
+            var allCourseIds = teacherCourseMap.Values.SelectMany(s => s).Distinct().ToList();
+            var courseStudentMap = new Dictionary<long, List<long>>();
+            if (allCourseIds.Count > 0)
+            {
+                var csRows = await db.Queryable<CourseStudent>()
+                    .InnerJoin<Student>((cs, s) => cs.StudentId == s.Id)
+                    .Where((cs, s) => cs.TenantId == tenantId && cs.IsDeleted == false &&
+                                      s.TenantId == tenantId && s.IsDeleted == false &&
+                                      allCourseIds.Contains(cs.CourseId))
+                    .Select((cs, s) => new { cs.CourseId, cs.StudentId })
+                    .ToListAsync();
+
+                foreach (var row in csRows)
+                {
+                    if (!courseStudentMap.TryGetValue(row.CourseId, out var list))
+                    {
+                        list = [];
+                        courseStudentMap[row.CourseId] = list;
+                    }
+                    list.Add(row.StudentId);
+                }
+            }
+
+            foreach (var item in items)
+            {
+                var courseSet = teacherCourseMap[item.Id];
+                item.CourseCount = courseSet.Count;
+                var stuSet = new HashSet<long>();
+                foreach (var cid in courseSet)
+                {
+                    if (courseStudentMap.TryGetValue(cid, out var sids))
+                    {
+                        foreach (var sid in sids) stuSet.Add(sid);
+                    }
+                }
+                item.StudentCount = stuSet.Count;
+            }
+        }
 
         return new PagedResult<TeacherListDto>
         {

@@ -50,14 +50,14 @@ public static class DbInitializer
         typeof(Teacher), typeof(Student), typeof(Parent), typeof(ParentStudent),
         typeof(ParentConfirmation),
 
-        typeof(Course), typeof(CourseStudent),
+        typeof(Course), typeof(CourseStudent), typeof(CourseTeacher),
 
         typeof(ScheduleRule), typeof(Schedule), typeof(ScheduleStudent),
         typeof(ScheduleChangeLog), typeof(LeaveRequest), typeof(MakeupRecord), typeof(ScheduleLocation),
 
         typeof(Attendance), typeof(AttendanceLog), typeof(AttendanceQrCode),
 
-        typeof(Homework), typeof(HomeworkStudent), typeof(Submission), typeof(SubmissionFile),
+        typeof(Homework), typeof(HomeworkFile), typeof(HomeworkStudent), typeof(Submission), typeof(SubmissionFile),
         typeof(HomeworkFeedback), typeof(KnowledgeTag), typeof(SubmissionTag),
 
         typeof(StudyRecord), typeof(StudyTag), typeof(StudyRecordTag), typeof(StudentPointRecord),

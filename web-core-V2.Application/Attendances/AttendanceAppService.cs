@@ -439,12 +439,15 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             {
                 var teacherId = CurrentUser.RequireTeacherId();
                 var tid = CurrentUser.TenantId;
+                var coCourseIds = await _sqlSugarClient.Queryable<CourseTeacher>()
+                    .Where(ct => ct.TenantId == tid && ct.TeacherId == teacherId && ct.IsDeleted == false)
+                    .Select(ct => ct.CourseId)
+                    .Distinct()
+                    .ToListAsync();
+
                 stmt = stmt.Where((a, s) => SqlFunc.Subqueryable<Schedule>()
                     .Where(sc => sc.Id == a.ScheduleId && sc.TenantId == tid && sc.IsDeleted == false &&
-                                 (sc.TeacherId == teacherId ||
-                                  SqlFunc.Subqueryable<CourseTeacher>()
-                                      .Where(ct => ct.CourseId == sc.CourseId && ct.TeacherId == teacherId && ct.TenantId == tid && ct.IsDeleted == false)
-                                      .Any()))
+                                 (sc.TeacherId == teacherId || coCourseIds.Contains(sc.CourseId)))
                     .Any());
             }
             else if (CurrentUser.IsInRole(AppConstants.Role.Parent))
