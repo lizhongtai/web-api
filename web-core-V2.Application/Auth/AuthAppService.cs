@@ -81,15 +81,12 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             // 手机号快捷登录：用微信授权 phoneCode 换取真实手机号，严格匹配系统已有账号
             var phone = await _weChat.GetPhoneNumberAsync(input.PhoneCode);
 
-            user = await _sysUserRepo.AsQueryable()
+            var candidates = await _sysUserRepo.AsQueryable()
                 .Where(x => x.IsDeleted == false && x.Mobile == phone)
                 .WhereIF(tenantId > 0, x => x.TenantId == tenantId)
-                .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
-                .OrderByDescending(x => x.LastLoginTime)
-                .OrderBy(x => x.Id)
-                .FirstAsync();
+                .ToListAsync();
 
-            if (user is null)
+            if (candidates.Count == 0)
             {
                 throw new BusinessException(
                     ErrorCode.Unauthorized,
@@ -97,10 +94,7 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
                     401);
             }
 
-            if (user.Status != (int)CommonStatus.Enabled)
-            {
-                throw new BusinessException(ErrorCode.Forbidden, "账号已停用", 403);
-            }
+            user = await SelectBestLoginCandidateAsync(candidates);
 
             // 首次用该微信登录或换绑手机号时，先解绑同租户下占用该 OpenId 的旧账号，防止静默登录串号或撞唯一索引
             var needBind = string.IsNullOrWhiteSpace(user.OpenId) || user.OpenId != session.OpenId;
@@ -128,15 +122,12 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         else
         {
             // 未传 phoneCode 的兜底路径：仅允许已绑定微信且系统中登记了手机号的既有账号登录，禁止自动建号
-            user = await _sysUserRepo.AsQueryable()
+            var openIdUsers = await _sysUserRepo.AsQueryable()
                 .Where(x => x.IsDeleted == false && x.OpenId == session.OpenId)
                 .WhereIF(tenantId > 0, x => x.TenantId == tenantId)
-                .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
-                .OrderByDescending(x => x.LastLoginTime)
-                .OrderBy(x => x.Id)
-                .FirstAsync();
+                .ToListAsync();
 
-            if (user is null || string.IsNullOrWhiteSpace(user.Mobile))
+            if (openIdUsers.Count == 0)
             {
                 throw new BusinessException(
                     ErrorCode.Unauthorized,
@@ -144,9 +135,14 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
                     401);
             }
 
-            if (user.Status != (int)CommonStatus.Enabled)
+            user = await SelectBestLoginCandidateAsync(openIdUsers);
+
+            if (string.IsNullOrWhiteSpace(user.Mobile))
             {
-                throw new BusinessException(ErrorCode.Forbidden, "账号已停用", 403);
+                throw new BusinessException(
+                    ErrorCode.Unauthorized,
+                    "当前微信未绑定系统手机号账号，请使用已登记的手机号快捷登录或联系管理员开通",
+                    401);
             }
         }
 
@@ -196,45 +192,41 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         }
 
         var tenantId = ResolveLoginTenantId(input.TenantId);
-        var baseQuery = _sysUserRepo.AsQueryable()
-            .Where(x => x.IsDeleted == false)
-            .WhereIF(tenantId > 0, x => x.TenantId == tenantId);
+        var mobileCandidates = await _sysUserRepo.AsQueryable()
+            .Where(x => x.IsDeleted == false && x.Mobile == account)
+            .WhereIF(tenantId > 0, x => x.TenantId == tenantId)
+            .ToListAsync();
 
-        var candidate = await baseQuery
-            .Where(x => x.Mobile == account)
-            .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
-            .OrderByDescending(x => x.LastLoginTime)
-            .OrderBy(x => x.Id)
-            .FirstAsync();
-
-        if (candidate is null)
+        List<SysUser> candidates = mobileCandidates;
+        if (candidates.Count == 0)
         {
             var nickMatches = await _sysUserRepo.AsQueryable()
                 .Where(x => x.IsDeleted == false && x.Nickname == account)
                 .WhereIF(tenantId > 0, x => x.TenantId == tenantId)
-                .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
-                .OrderBy(x => x.Id)
-                .Take(2)
                 .ToListAsync();
 
-            if (nickMatches.Count > 1)
+            if (nickMatches.Select(x => x.TenantId).Distinct().Count() == 1 && nickMatches.Count > 1)
             {
                 throw new BusinessException(ErrorCode.ParamError, "该昵称存在多个账号，请使用手机号登录", 400);
             }
 
-            candidate = nickMatches.FirstOrDefault();
+            candidates = nickMatches;
         }
 
-        if (candidate is null || !PasswordHasher.Verify(input.Password, candidate.PasswordHash))
+        if (candidates.Count == 0)
         {
             await _redis.IncrementAsync(failKey, TimeSpan.FromMinutes(15));
             throw new BusinessException(ErrorCode.Unauthorized, "账号或密码错误，请联系管理员核对或重置密码", 401);
         }
 
-        if (candidate.Status != (int)CommonStatus.Enabled)
+        var passwordMatched = candidates.Where(c => PasswordHasher.Verify(input.Password, c.PasswordHash)).ToList();
+        if (passwordMatched.Count == 0)
         {
-            throw new BusinessException(ErrorCode.Forbidden, "账号已停用", 403);
+            await _redis.IncrementAsync(failKey, TimeSpan.FromMinutes(15));
+            throw new BusinessException(ErrorCode.Unauthorized, "账号或密码错误，请联系管理员核对或重置密码", 401);
         }
+
+        var candidate = await SelectBestLoginCandidateAsync(passwordMatched);
 
         await _redis.RemoveAsync(failKey);
 
@@ -318,24 +310,25 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         }
 
         var roleNames = await GetRoleNamesAsync(user.Id);
+        var activeTenantId = CurrentUser.TenantId > 0 ? CurrentUser.TenantId : user.TenantId;
         var tenant = await _sysTenantRepo.AsQueryable()
-            .Where(x => x.Id == user.TenantId)
+            .Where(x => x.Id == activeTenantId && x.IsDeleted == false)
             .FirstAsync();
         var teacher = await _teacherRepo.AsQueryable()
-            .Where(x => x.TenantId == CurrentUser.TenantId && x.UserId == user.Id && x.IsDeleted == false)
+            .Where(x => x.TenantId == activeTenantId && x.UserId == user.Id && x.IsDeleted == false)
             .FirstAsync();
         var student = await _studentRepo.AsQueryable()
-            .Where(x => x.TenantId == CurrentUser.TenantId && x.UserId == user.Id && x.IsDeleted == false)
+            .Where(x => x.TenantId == activeTenantId && x.UserId == user.Id && x.IsDeleted == false)
             .FirstAsync();
 
         // 后台可见菜单：管理员看全部，其余按「角色 → 菜单分配」解析（未配置的角色走默认可见范围）
         var isAdmin = MenuResolver.IsMenuAdmin(CurrentUser.IsSuperAdmin, roles);
-        var menuCodes = await MenuResolver.ResolveAsync(_sysRoleRepo, _sysRoleMenuRepo, CurrentUser.TenantId, roles, isAdmin);
+        var menuCodes = await MenuResolver.ResolveAsync(_sysRoleRepo, _sysRoleMenuRepo, activeTenantId, roles, isAdmin);
 
         return new CurrentUserDto
         {
             Id = user.Id,
-            TenantId = user.TenantId,
+            TenantId = activeTenantId,
             TenantName = tenant?.TenantName,
             Nickname = user.Nickname,
             AvatarUrl = user.AvatarUrl,
@@ -448,8 +441,174 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         return true;
     }
 
-    private async Task<LoginResultDto> BuildLoginResultAsync(SysUser user, bool isNewUser)
-    {        var roles = await GetRolesAsync(user.Id);
+    /// <summary>查询当前账号可切换的所属机构列表（超管默认拥有全部机构，普通用户返回同手机号名下所有启用机构）</summary>
+    [Route("/api/auth/my-tenants")]
+    [HttpGet]
+    [Authorize]
+    public async Task<List<MyTenantDto>> GetMyTenantsAsync()
+    {
+        var currentTenantId = CurrentUser.TenantId;
+        var now = DateTime.UtcNow;
+
+        if (CurrentUser.IsSuperAdmin)
+        {
+            var allTenants = await _sysTenantRepo.AsQueryable()
+                .Where(x => x.IsDeleted == false)
+                .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
+                .OrderBy(x => x.Id)
+                .ToListAsync();
+
+            return allTenants.Select(t => new MyTenantDto
+            {
+                TenantId = t.Id,
+                TenantCode = t.TenantCode,
+                TenantName = t.TenantName,
+                Status = t.Status,
+                IsCurrent = t.Id == currentTenantId,
+                UserType = (int)UserType.SuperAdmin,
+                UserTypeName = "超级管理员"
+            }).ToList();
+        }
+
+        var me = await _sysUserRepo.AsQueryable()
+            .Where(x => x.Id == CurrentUser.UserId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.Unauthorized();
+
+        var myAccounts = string.IsNullOrWhiteSpace(me.Mobile)
+            ? [me]
+            : await _sysUserRepo.AsQueryable()
+                .Where(x => x.IsDeleted == false && x.Mobile == me.Mobile && x.Status == (int)CommonStatus.Enabled)
+                .OrderBy(x => x.TenantId)
+                .ToListAsync();
+
+        var tenantIds = myAccounts.Select(x => x.TenantId).Distinct().ToList();
+        var tenants = await _sysTenantRepo.AsQueryable()
+            .Where(t => t.IsDeleted == false && tenantIds.Contains(t.Id) &&
+                        t.Status == (int)CommonStatus.Enabled &&
+                        (t.ExpireTime == null || t.ExpireTime >= now))
+            .OrderBy(t => t.Id)
+            .ToListAsync();
+        var tenantMap = tenants.ToDictionary(t => t.Id);
+
+        var list = new List<MyTenantDto>();
+        foreach (var acc in myAccounts.GroupBy(x => x.TenantId).Select(g => g.First()))
+        {
+            if (!tenantMap.TryGetValue(acc.TenantId, out var t)) continue;
+            list.Add(new MyTenantDto
+            {
+                TenantId = t.Id,
+                TenantCode = t.TenantCode,
+                TenantName = t.TenantName,
+                Status = t.Status,
+                IsCurrent = t.Id == currentTenantId,
+                UserType = acc.UserType,
+                UserTypeName = UserTypeText((UserType)acc.UserType)
+            });
+        }
+
+        return list;
+    }
+
+    /// <summary>切换当前所属机构（换签目标机构的新 Token，并记录 LastLoginTime 以便下次自动进入）</summary>
+    [Route("/api/auth/switch-tenant")]
+    [HttpPost]
+    [Authorize]
+    public async Task<LoginResultDto> SwitchTenantAsync([FromBody] SwitchTenantInput input)
+    {
+        if (input.TenantId <= 0)
+        {
+            throw BusinessException.Param("请选择要切换的机构");
+        }
+
+        var now = DateTime.UtcNow;
+        var targetTenant = await _sysTenantRepo.AsQueryable()
+            .Where(x => x.Id == input.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("目标机构不存在");
+
+        if (!CurrentUser.IsSuperAdmin)
+        {
+            if (targetTenant.Status != (int)CommonStatus.Enabled)
+            {
+                throw BusinessException.Forbidden("目标机构已停用，无法切换");
+            }
+            if (targetTenant.ExpireTime.HasValue && targetTenant.ExpireTime.Value < now)
+            {
+                throw BusinessException.Forbidden("目标机构服务已到期，无法切换");
+            }
+        }
+
+        var me = await _sysUserRepo.AsQueryable()
+            .Where(x => x.Id == CurrentUser.UserId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.Unauthorized();
+
+        if (CurrentUser.IsSuperAdmin)
+        {
+            return await BuildLoginResultAsync(me, isNewUser: false, overrideTenantId: targetTenant.Id);
+        }
+
+        if (string.IsNullOrWhiteSpace(me.Mobile))
+        {
+            throw BusinessException.Forbidden("当前账号未绑定手机号，无法跨机构切换");
+        }
+
+        var targetUser = await _sysUserRepo.AsQueryable()
+            .Where(x => x.TenantId == targetTenant.Id && x.Mobile == me.Mobile && x.IsDeleted == false)
+            .OrderByDescending(x => x.Status == (int)CommonStatus.Enabled)
+            .OrderBy(x => x.Id)
+            .FirstAsync() ?? throw BusinessException.Forbidden("您的手机号在该机构下没有账号");
+
+        if (targetUser.Status != (int)CommonStatus.Enabled)
+        {
+            throw BusinessException.Forbidden("您在该机构下的账号已停用");
+        }
+
+        return await BuildLoginResultAsync(targetUser, isNewUser: false);
+    }
+
+    private async Task<SysUser> SelectBestLoginCandidateAsync(List<SysUser> candidates)
+    {
+        var now = DateTime.UtcNow;
+        var tenantIds = candidates.Select(x => x.TenantId).Distinct().ToList();
+        var tenants = await _sysTenantRepo.AsQueryable()
+            .Where(t => t.IsDeleted == false && tenantIds.Contains(t.Id))
+            .ToListAsync();
+        var tenantMap = tenants.ToDictionary(t => t.Id);
+
+        // 优先过滤出所属机构处于启用且未过期（或超管账号）的候选
+        var activeTenantCandidates = candidates.Where(u =>
+        {
+            if ((UserType)u.UserType == UserType.SuperAdmin) return true;
+            if (!tenantMap.TryGetValue(u.TenantId, out var t)) return false;
+            return t.Status == (int)CommonStatus.Enabled && (!t.ExpireTime.HasValue || t.ExpireTime.Value >= now);
+        }).ToList();
+
+        if (activeTenantCandidates.Count == 0)
+        {
+            throw new BusinessException(ErrorCode.Forbidden, "所属机构已停用或已到期，所属数据暂不可使用", 403);
+        }
+
+        var enabledUsers = activeTenantCandidates
+            .Where(u => u.Status == (int)CommonStatus.Enabled)
+            .ToList();
+
+        if (enabledUsers.Count == 0)
+        {
+            throw new BusinessException(ErrorCode.Forbidden, "账号已停用", 403);
+        }
+
+        // 多机构选号规则：有登录/切换历史（LastLoginTime 非空）按最近一次优先；首次登录（全为空）按 TenantId 升序取第 1 个机构
+        return enabledUsers
+            .OrderByDescending(u => u.LastLoginTime.HasValue)
+            .ThenByDescending(u => u.LastLoginTime)
+            .ThenBy(u => u.TenantId)
+            .ThenBy(u => u.Id)
+            .First();
+    }
+
+    private async Task<LoginResultDto> BuildLoginResultAsync(SysUser user, bool isNewUser, long? overrideTenantId = null)
+    {
+        var effectiveTenantId = overrideTenantId ?? user.TenantId;
+        var roles = await GetRolesAsync(user.Id);
         if (roles.Count == 0)
         {
             // 未分配角色时按用户主类型兜底
@@ -457,13 +616,24 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
         }
 
         var teacher = await _teacherRepo.AsQueryable()
-            .Where(x => x.TenantId == user.TenantId && x.UserId == user.Id && x.IsDeleted == false)
+            .Where(x => x.TenantId == effectiveTenantId && x.UserId == user.Id && x.IsDeleted == false)
             .FirstAsync();
         var student = await _studentRepo.AsQueryable()
-            .Where(x => x.TenantId == user.TenantId && x.UserId == user.Id && x.IsDeleted == false)
+            .Where(x => x.TenantId == effectiveTenantId && x.UserId == user.Id && x.IsDeleted == false)
             .FirstAsync();
 
-        var token = _jwt.CreateToken(user, roles, teacher?.Id, student?.Id);
+        var tokenUser = overrideTenantId.HasValue
+            ? new SysUser
+            {
+                Id = user.Id,
+                TenantId = effectiveTenantId,
+                UserType = user.UserType,
+                Nickname = user.Nickname,
+                AvatarUrl = user.AvatarUrl
+            }
+            : user;
+
+        var token = _jwt.CreateToken(tokenUser, roles, teacher?.Id, student?.Id);
 
         // 覆盖前先吊销旧 RefreshToken，确保登出/改密时不会残留可刷新的历史令牌
         var previousToken = await _redis.GetAsync($"refresh_token:{user.Id}");

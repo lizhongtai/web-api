@@ -159,3 +159,27 @@ public sealed class CurrentUserDto
     /// </summary>
     public IReadOnlyList<string> MenuCodes { get; set; } = [];
 }
+
+/// <summary>当前账号可切换的所属机构项</summary>
+public sealed class MyTenantDto
+{
+    public long TenantId { get; set; }
+
+    public string TenantCode { get; set; } = string.Empty;
+
+    public string TenantName { get; set; } = string.Empty;
+
+    public int Status { get; set; }
+
+    public bool IsCurrent { get; set; }
+
+    public int UserType { get; set; }
+
+    public string UserTypeName { get; set; } = string.Empty;
+}
+
+/// <summary>切换当前所属机构入参</summary>
+public sealed class SwitchTenantInput
+{
+    public long TenantId { get; set; }
+}

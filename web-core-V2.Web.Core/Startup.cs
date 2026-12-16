@@ -266,6 +266,7 @@ public sealed class Startup : AppStartup
         // 14. Controllers + Furion 规范化接口与统一结果提供器
         services.AddControllers(options =>
             {
+                options.Filters.Add<TenantStatusFilter>();
                 options.Filters.Add<RequireMenuFilter>();
                 options.Filters.Add<OperationLogFilter>();
             })

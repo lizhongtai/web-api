@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 using SqlSugar;
 using web_core_V2.Application.System.Dto;
 using web_core_V2.Core.Common.Attributes;
@@ -27,6 +28,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
     private readonly IRepository<SysTenant> _sysTenantRepo;
     private readonly IRepository<SysUser> _sysUserRepo;
     private readonly IRepository<SysUserRole> _sysUserRoleRepo;
+    private readonly IMemoryCache? _memoryCache;
 
     public SystemAppService(
         IRepository<OperationLog> operationLogRepo,
@@ -36,7 +38,8 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         IRepository<SysRolePermission> sysRolePermissionRepo,
         IRepository<SysTenant> sysTenantRepo,
         IRepository<SysUser> sysUserRepo,
-        IRepository<SysUserRole> sysUserRoleRepo)
+        IRepository<SysUserRole> sysUserRoleRepo,
+        IMemoryCache? memoryCache = null)
     {
         _operationLogRepo = operationLogRepo;
         _parentRepo = parentRepo;
@@ -46,6 +49,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         _sysTenantRepo = sysTenantRepo;
         _sysUserRepo = sysUserRepo;
         _sysUserRoleRepo = sysUserRoleRepo;
+        _memoryCache = memoryCache;
 
     }
 
@@ -408,6 +412,66 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         return await _sysRoleRepo.Insertable(role).ExecuteReturnBigIdentityAsync();
     }
 
+    /// <summary>编辑角色：允许修改角色名称、描述与状态；系统内置角色编码受保护不可修改，SUPER_ADMIN 不可停用</summary>
+    [Route("/api/system/roles/{id:long}")]
+    [HttpPut]
+    [RequireMenu("system.roles")]
+    [OperationLog("System", "UpdateRole")]
+    public async Task<long> UpdateRoleAsync(long id, [FromBody] RoleInput input)
+    {
+        var role = await _sysRoleRepo.AsQueryable()
+            .Where(x => x.Id == id && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("角色不存在");
+
+        var name = input.RoleName.Trim();
+        if (name.Length == 0) throw BusinessException.Param("角色名称不能为空");
+        if (name.Length > 100) throw BusinessException.Param("角色名称最长 100 个字符");
+
+        var builtInCodes = new[]
+        {
+            AppConstants.Role.SuperAdmin,
+            AppConstants.Role.TenantAdmin,
+            AppConstants.Role.Teacher,
+            AppConstants.Role.Student,
+            AppConstants.Role.Parent
+        };
+        var isBuiltIn = builtInCodes.Contains(role.RoleCode, StringComparer.OrdinalIgnoreCase);
+
+        var newCode = string.IsNullOrWhiteSpace(input.RoleCode) ? role.RoleCode : input.RoleCode.Trim();
+        if (isBuiltIn && !string.Equals(newCode, role.RoleCode, StringComparison.OrdinalIgnoreCase))
+        {
+            throw BusinessException.Param("系统内置角色编码受保护，不能修改");
+        }
+        if (string.Equals(role.RoleCode, AppConstants.Role.SuperAdmin, StringComparison.OrdinalIgnoreCase) &&
+            input.Status != (int)CommonStatus.Enabled)
+        {
+            throw BusinessException.Forbidden("超级管理员角色不允许停用");
+        }
+        if (!CurrentUser.IsSuperAdmin &&
+            string.Equals(newCode, AppConstants.Role.SuperAdmin, StringComparison.OrdinalIgnoreCase))
+        {
+            throw BusinessException.Forbidden("仅超级管理员可设置超级管理员角色编码");
+        }
+
+        var dup = await _sysRoleRepo.AsQueryable()
+            .Where(x => x.TenantId == CurrentUser.TenantId && x.IsDeleted == false && x.Id != id)
+            .Where(x => x.RoleCode == newCode || x.RoleName == name)
+            .AnyAsync();
+        if (dup) throw BusinessException.Param("角色编码或名称已存在");
+
+        role.RoleCode = newCode;
+        role.RoleName = name;
+        role.Status = input.Status;
+        role.Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim();
+        CurrentUser.FillUpdate(role, CurrentUser.UserId);
+
+        await _sysRoleRepo.Updateable(role)
+            .UpdateColumns(x => new { x.RoleCode, x.RoleName, x.Status, x.Description, x.UpdatedTime, x.UpdatedUserId })
+            .ExecuteCommandAsync();
+
+        return id;
+    }
+
     [Route("/api/system/users/{userId:long}/roles")]
     [RequireMenu("system.users")]
     [HttpPost]
@@ -753,7 +817,7 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         return rows.Select(ToTenantDto).ToList();
     }
 
-    /// <summary>新增机构（仅超级管理员）</summary>
+    /// <summary>新增机构（仅超级管理员）：自动初始化该机构的角色、菜单与初始工作室管理员账号</summary>
     [Route("/api/system/tenants")]
     [HttpPost]
     [RequireMenu("system.tenants")]
@@ -768,6 +832,22 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
             throw BusinessException.Param("机构名称不能为空");
         }
 
+        var adminMobile = (input.AdminMobile ?? input.ContactPhone)?.Trim();
+        if (string.IsNullOrWhiteSpace(adminMobile))
+        {
+            throw BusinessException.Param("请填写工作室管理员手机号");
+        }
+        if (!global::System.Text.RegularExpressions.Regex.IsMatch(adminMobile, @"^1\d{10}$"))
+        {
+            throw BusinessException.Param("工作室管理员手机号格式不正确（需为 11 位手机号）");
+        }
+
+        var adminName = (input.AdminName ?? input.ContactName)?.Trim();
+        if (string.IsNullOrWhiteSpace(adminName))
+        {
+            adminName = $"{name}管理员";
+        }
+
         var code = string.IsNullOrWhiteSpace(input.TenantCode)
             ? $"ORG{DateTime.UtcNow:yyyyMMddHHmmss}"
             : input.TenantCode.Trim().ToUpperInvariant();
@@ -779,17 +859,129 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
             throw BusinessException.Param("机构编码或机构名称已存在");
         }
 
-        var entity = new SysTenant
+        var now = DateTime.UtcNow;
+        var db = _sysTenantRepo.AsSugarClient();
+        var newTenantId = 0L;
+
+        var tran = await db.Ado.UseTranAsync(async () =>
         {
-            TenantCode = code,
-            TenantName = name,
-            ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? null : input.ContactName.Trim(),
-            ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? null : input.ContactPhone.Trim(),
-            Status = input.Status,
-            ExpireTime = input.ExpireTime ?? DateTime.UtcNow.AddYears(5)
-        };
-        CurrentUser.FillCreate(entity, CurrentUser.TenantId, CurrentUser.UserId);
-        return await _sysTenantRepo.Insertable(entity).ExecuteReturnBigIdentityAsync();
+            var entity = new SysTenant
+            {
+                TenantCode = code,
+                TenantName = name,
+                ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? adminName : input.ContactName.Trim(),
+                ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? adminMobile : input.ContactPhone.Trim(),
+                Status = input.Status,
+                ExpireTime = input.ExpireTime ?? DateTime.UtcNow.AddYears(5)
+            };
+            CurrentUser.FillCreate(entity, CurrentUser.TenantId, CurrentUser.UserId);
+            newTenantId = await _sysTenantRepo.Insertable(entity).ExecuteReturnBigIdentityAsync();
+
+            // 1. 为新机构初始化 4 套基础角色及对应权限与菜单
+            var roleNames = new Dictionary<string, string>
+            {
+                [AppConstants.Role.TenantAdmin] = "工作室管理员",
+                [AppConstants.Role.Teacher] = "老师",
+                [AppConstants.Role.Student] = "学生",
+                [AppConstants.Role.Parent] = "家长"
+            };
+
+            var allPermissions = await db.Queryable<SysPermission>().ToListAsync();
+            long tenantAdminRoleId = 0;
+
+            foreach (var item in roleNames)
+            {
+                var role = new SysRole
+                {
+                    TenantId = newTenantId,
+                    RoleCode = item.Key,
+                    RoleName = item.Value,
+                    Status = (int)CommonStatus.Enabled,
+                    Description = item.Value,
+                    CreatedTime = now,
+                    CreatedUserId = CurrentUser.UserId
+                };
+                role.Id = await _sysRoleRepo.Insertable(role).ExecuteReturnBigIdentityAsync();
+
+                if (item.Key == AppConstants.Role.TenantAdmin)
+                {
+                    tenantAdminRoleId = role.Id;
+                    foreach (var p in allPermissions)
+                    {
+                        await _sysRolePermissionRepo.Insertable(new SysRolePermission
+                        {
+                            TenantId = newTenantId,
+                            RoleId = role.Id,
+                            PermissionId = p.Id,
+                            CreatedTime = now
+                        }).ExecuteCommandAsync();
+                    }
+                }
+                else if (item.Key == AppConstants.Role.Teacher)
+                {
+                    var teacherPerms = allPermissions.Where(x =>
+                        x.PermissionCode.StartsWith("schedule:") ||
+                        x.PermissionCode.StartsWith("student:") ||
+                        x.PermissionCode.StartsWith("attendance:") ||
+                        x.PermissionCode.StartsWith("homework:") ||
+                        x.PermissionCode.StartsWith("study:"));
+                    foreach (var p in teacherPerms)
+                    {
+                        await _sysRolePermissionRepo.Insertable(new SysRolePermission
+                        {
+                            TenantId = newTenantId,
+                            RoleId = role.Id,
+                            PermissionId = p.Id,
+                            CreatedTime = now
+                        }).ExecuteCommandAsync();
+                    }
+                }
+
+                foreach (var menuCode in MenuCatalog.DefaultsFor(item.Key))
+                {
+                    await _sysRoleMenuRepo.Insertable(new SysRoleMenu
+                    {
+                        TenantId = newTenantId,
+                        RoleId = role.Id,
+                        MenuCode = menuCode,
+                        CreatedTime = now,
+                        CreatedUserId = CurrentUser.UserId
+                    }).ExecuteCommandAsync();
+                }
+            }
+
+            // 2. 为新机构创建初始工作室管理员账号（允许该手机号在其他机构已存在）
+            var adminUser = new SysUser
+            {
+                TenantId = newTenantId,
+                Nickname = adminName,
+                Mobile = adminMobile,
+                UserType = (int)UserType.TenantAdmin,
+                PasswordHash = Auth.AuthAppService.Hash(AppConstants.DefaultPassword),
+                Status = (int)CommonStatus.Enabled,
+                CreatedTime = now,
+                CreatedUserId = CurrentUser.UserId
+            };
+            adminUser.Id = await _sysUserRepo.Insertable(adminUser).ExecuteReturnBigIdentityAsync();
+
+            if (tenantAdminRoleId > 0)
+            {
+                await _sysUserRoleRepo.Insertable(new SysUserRole
+                {
+                    TenantId = newTenantId,
+                    UserId = adminUser.Id,
+                    RoleId = tenantAdminRoleId,
+                    CreatedTime = now
+                }).ExecuteCommandAsync();
+            }
+        });
+
+        if (!tran.IsSuccess)
+        {
+            throw tran.ErrorException ?? BusinessException.Internal("创建机构失败");
+        }
+
+        return newTenantId;
     }
 
     /// <summary>编辑机构信息（非超管仅允许编辑当前所属机构）</summary>
@@ -821,6 +1013,26 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
             throw BusinessException.Param("该机构名称已存在");
         }
 
+        if (!string.IsNullOrWhiteSpace(input.TenantCode))
+        {
+            var newCode = input.TenantCode.Trim().ToUpperInvariant();
+            if (!string.Equals(newCode, tenant.TenantCode, StringComparison.OrdinalIgnoreCase))
+            {
+                var dupCode = await _sysTenantRepo.AsQueryable()
+                    .AnyAsync(x => x.IsDeleted == false && x.TenantCode == newCode && x.Id != id);
+                if (dupCode)
+                {
+                    throw BusinessException.Param("该机构编码已被其他机构使用");
+                }
+                tenant.TenantCode = newCode;
+            }
+        }
+
+        if (id == AppConstants.DefaultTenantId && input.Status != (int)CommonStatus.Enabled)
+        {
+            throw BusinessException.Forbidden("系统默认主机构不允许停用");
+        }
+
         tenant.TenantName = name;
         tenant.ContactName = string.IsNullOrWhiteSpace(input.ContactName) ? null : input.ContactName.Trim();
         tenant.ContactPhone = string.IsNullOrWhiteSpace(input.ContactPhone) ? null : input.ContactPhone.Trim();
@@ -835,8 +1047,11 @@ public sealed class SystemAppService : ISystemAppService, IDynamicApiController,
         CurrentUser.FillUpdate(tenant, CurrentUser.UserId);
 
         await _sysTenantRepo.Updateable(tenant)
-            .UpdateColumns(x => new { x.TenantName, x.ContactName, x.ContactPhone, x.Status, x.ExpireTime, x.UpdatedTime, x.UpdatedUserId })
+            .UpdateColumns(x => new { x.TenantCode, x.TenantName, x.ContactName, x.ContactPhone, x.Status, x.ExpireTime, x.UpdatedTime, x.UpdatedUserId })
             .ExecuteCommandAsync();
+
+        // 实时失效机构状态缓存，停用/启用秒级生效
+        _memoryCache?.Remove($"tenant:status:{id}");
 
         return id;
     }

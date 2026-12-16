@@ -69,7 +69,10 @@ public sealed class TeacherHubUnifyResultProvider : IUnifyResultProvider
             default:
                 code = -1;
                 httpStatus = (int)HttpStatusCode.InternalServerError;
-                message = "服务器内部错误";
+                var detailMsg = exception.InnerException?.Message ?? exception.Message;
+                message = string.IsNullOrWhiteSpace(detailMsg)
+                    ? "服务器内部错误"
+                    : (detailMsg.Length > 240 ? detailMsg[..240] + "…" : detailMsg);
                 break;
         }
 

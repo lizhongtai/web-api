@@ -261,4 +261,12 @@ public sealed class TenantInput
     public int Status { get; set; } = (int)CommonStatus.Enabled;
 
     public DateTime? ExpireTime { get; set; }
+
+    /// <summary>新增机构时的初始工作室管理员姓名（不填则取 ContactName 或「机构名称 + 管理员」）</summary>
+    [StringLength(50, ErrorMessage = "管理员姓名不能超过 50 字")]
+    public string? AdminName { get; set; }
+
+    /// <summary>新增机构时的初始工作室管理员手机号（允许跨机构重复，默认密码 glt@2026）</summary>
+    [StringLength(30, ErrorMessage = "管理员手机号不能超过 30 位")]
+    public string? AdminMobile { get; set; }
 }

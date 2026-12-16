@@ -17,7 +17,30 @@ public static class CurrentUser
 
     public static bool IsAuthenticated => Principal?.Identity?.IsAuthenticated == true;
 
-    public static long TenantId => IsAuthenticated ? (GetLong(AppConstants.ClaimTypes.TenantId) ?? 0) : 0;
+    public static long TenantId
+    {
+        get
+        {
+            if (!IsAuthenticated)
+            {
+                return 0;
+            }
+
+            // 仅超级管理员允许通过请求头 X-Tenant-Id 切换当前操作的所属机构，其余角色强制锁定 JWT 中的 tenant_id
+            if (IsSuperAdmin)
+            {
+                var headerTenant = App.HttpContext?.Request.Headers["X-Tenant-Id"].ToString();
+                if (!string.IsNullOrWhiteSpace(headerTenant) &&
+                    long.TryParse(headerTenant.Trim(), out var overrideTenantId) &&
+                    overrideTenantId > 0)
+                {
+                    return overrideTenantId;
+                }
+            }
+
+            return GetLong(AppConstants.ClaimTypes.TenantId) ?? 0;
+        }
+    }
 
     public static long UserId =>
         IsAuthenticated
