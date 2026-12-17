@@ -22,6 +22,7 @@ using StackExchange.Redis;
 using web_core_V2.Core.Common.Extensions;
 using web_core_V2.Core.Domain.Constants;
 using web_core_V2.Core.Infrastructure.Database;
+using web_core_V2.Core.Infrastructure.Email;
 using web_core_V2.Core.Infrastructure.Redis;
 using web_core_V2.Core.Infrastructure.Repositories;
 using web_core_V2.Core.Infrastructure.SignalR;
@@ -49,6 +50,7 @@ public sealed class Startup : AppStartup
         services.AddConfigurableOptions<RedisOptions>();
         services.AddConfigurableOptions<WeChatOptions>();
         services.AddConfigurableOptions<WeatherOptions>();
+        services.AddConfigurableOptions<SesOptions>();
 
         // 2. HTTP 上下文、内存缓存与 Mapster 全局配置
         services.AddHttpContextAccessor();
@@ -104,6 +106,7 @@ public sealed class Startup : AppStartup
         services.AddScoped<IMessageWriter, MessageWriter>();
         services.AddScoped<IOperationLogWriter, OperationLogWriter>();
         services.AddScoped<ParentUserLookup>();
+        services.AddScoped<ITencentSesService, TencentSesService>();
         services.AddHttpClient(nameof(WeChatService), c => c.Timeout = TimeSpan.FromSeconds(10));
         services.AddScoped<IWeChatService, WeChatService>();
         services.AddHttpClient(nameof(web_core_V2.Application.Weather.WeatherAppService), c => c.Timeout = TimeSpan.FromSeconds(8));

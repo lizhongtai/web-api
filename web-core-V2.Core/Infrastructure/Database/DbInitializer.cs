@@ -73,7 +73,10 @@ public static class DbInitializer
         typeof(StudentDailySnapshot), typeof(EventOutbox), typeof(ExportTask),
 
         // AI 小助手：会话落库 + 用量流水
-        typeof(AiConversation), typeof(AiMessage), typeof(AiUsageLog)
+        typeof(AiConversation), typeof(AiMessage), typeof(AiUsageLog),
+
+        // 2026 圣诞许愿树与贺卡分享
+        typeof(XmasUser), typeof(XmasCard)
     ];
 
     public static void InitializeCodeFirst(ISqlSugarClient db)
@@ -160,7 +163,12 @@ public static class DbInitializer
             """CREATE INDEX IF NOT EXISTS "IX_ParentStudent_Tenant_Parent_Student" ON "BIZ_PARENT_STUDENT" ("TenantId", "ParentId", "StudentId") WHERE "IsDeleted" = false;""",
             """CREATE INDEX IF NOT EXISTS "IX_ParentStudent_Tenant_Student" ON "BIZ_PARENT_STUDENT" ("TenantId", "StudentId") WHERE "IsDeleted" = false;""",
             """CREATE INDEX IF NOT EXISTS "IX_CourseStudent_Tenant_Course_Student" ON "CRS_COURSE_STUDENT" ("TenantId", "CourseId", "StudentId") WHERE "IsDeleted" = false;""",
-            """CREATE INDEX IF NOT EXISTS "IX_CourseStudent_Tenant_Student" ON "CRS_COURSE_STUDENT" ("TenantId", "StudentId") WHERE "IsDeleted" = false;"""
+            """CREATE INDEX IF NOT EXISTS "IX_CourseStudent_Tenant_Student" ON "CRS_COURSE_STUDENT" ("TenantId", "StudentId") WHERE "IsDeleted" = false;""",
+
+            // 2026 圣诞许愿树与贺卡分享索引
+            """CREATE UNIQUE INDEX IF NOT EXISTS "UX_XmasUser_Email_Active" ON "XMAS_USER" ("Email") WHERE "IsDeleted" = false;""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS "UX_XmasCard_Code_Active" ON "XMAS_CARD" ("Code") WHERE "IsDeleted" = false;""",
+            """CREATE INDEX IF NOT EXISTS "IX_XmasCard_SenderUserId" ON "XMAS_CARD" ("SenderUserId", "CreatedTime" DESC) WHERE "IsDeleted" = false;"""
         ];
 
         foreach (var sql in indexSqls)

@@ -26,15 +26,18 @@ public sealed class ScheduleGenerationService(
     private readonly IRepository<ScheduleStudent> _scheduleStudentRepo = scheduleStudentRepo;
 
 
+    private static int _scheduleNoSeq;
+
     public async Task<int> GenerateAsync(long tenantId, int days = 60, long operatorId = 0)
     {
-        var today = DateTime.UtcNow.AddHours(8).Date;
+        // 统一使用 Unspecified 的中国时区日期，避免 DateTimeKind.Utc 导致后续 ToUtc() 跳过 -8h 转换
+        var today = DateTime.SpecifyKind(DateTime.UtcNow.AddHours(8).Date, DateTimeKind.Unspecified);
         var horizon = today.AddDays(days);
         var now = DateTime.UtcNow;
 
         var rules = await _scheduleRuleRepo.AsQueryable()
             .Where(x => x.TenantId == tenantId && x.IsDeleted == false &&
-                        x.Status == (int)CommonStatus.Enabled && x.EndDate >= today)
+                        x.Status == (int)CommonStatus.Enabled)
             .ToListAsync();
 
         var generated = 0;
@@ -46,8 +49,14 @@ public sealed class ScheduleGenerationService(
                 continue;
             }
 
-            var from = rule.StartDate.Date < today ? today : rule.StartDate.Date;
-            var to = rule.EndDate.Date > horizon ? horizon : rule.EndDate.Date;
+            var ruleStartDate = DateTime.SpecifyKind(rule.StartDate.Date, DateTimeKind.Unspecified);
+            var ruleEndDate = DateTime.SpecifyKind(rule.EndDate.Date, DateTimeKind.Unspecified);
+            if (ruleEndDate < today)
+            {
+                continue;
+            }
+            var from = ruleStartDate < today ? today : ruleStartDate;
+            var to = ruleEndDate > horizon ? horizon : ruleEndDate;
             var startTime = TimeSpan.Parse(rule.StartTime);
             var endTime = TimeSpan.Parse(rule.EndTime);
 
@@ -58,13 +67,13 @@ public sealed class ScheduleGenerationService(
                     continue;
                 }
 
-                if (rule.RepeatType == (int)RepeatType.Monthly && date.Day != rule.StartDate.Day)
+                if (rule.RepeatType == (int)RepeatType.Monthly && date.Day != ruleStartDate.Day)
                 {
                     continue;
                 }
 
-                var start = (date + startTime).ToUtc();
-                var end = (date + endTime).ToUtc();
+                var start = DateTime.SpecifyKind(date + startTime, DateTimeKind.Unspecified).ToUtc();
+                var end = DateTime.SpecifyKind(date + endTime, DateTimeKind.Unspecified).ToUtc();
 
                 if (end <= now)
                 {
@@ -171,5 +180,9 @@ public sealed class ScheduleGenerationService(
         }
     }
 
-    internal static string GenerateScheduleNo() => $"SCH{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+    internal static string GenerateScheduleNo()
+    {
+        var seq = Math.Abs(Interlocked.Increment(ref _scheduleNoSeq) % 1000);
+        return $"SCH{DateTime.UtcNow:yyyyMMddHHmmssfff}{seq:D3}";
+    }
 }
