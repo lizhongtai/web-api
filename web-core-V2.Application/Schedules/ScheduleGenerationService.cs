@@ -15,15 +15,19 @@ public sealed class ScheduleGenerationService(
     ILogger<ScheduleGenerationService> logger,
     IRepository<CourseStudent> courseStudentRepo,
     IRepository<NotificationTask> notificationTaskRepo,
+    IRepository<ParentStudent> parentStudentRepo,
     IRepository<Schedule> scheduleRepo,
     IRepository<ScheduleRule> scheduleRuleRepo,
-    IRepository<ScheduleStudent> scheduleStudentRepo) : IScoped
+    IRepository<ScheduleStudent> scheduleStudentRepo,
+    IRepository<Teacher> teacherRepo) : IScoped
 {
     private readonly IRepository<CourseStudent> _courseStudentRepo = courseStudentRepo;
     private readonly IRepository<NotificationTask> _notificationTaskRepo = notificationTaskRepo;
+    private readonly IRepository<ParentStudent> _parentStudentRepo = parentStudentRepo;
     private readonly IRepository<Schedule> _scheduleRepo = scheduleRepo;
     private readonly IRepository<ScheduleRule> _scheduleRuleRepo = scheduleRuleRepo;
     private readonly IRepository<ScheduleStudent> _scheduleStudentRepo = scheduleStudentRepo;
+    private readonly IRepository<Teacher> _teacherRepo = teacherRepo;
 
 
     private static int _scheduleNoSeq;
@@ -165,14 +169,48 @@ public sealed class ScheduleGenerationService(
 
     private async Task CreateReminderTasksAsync(Schedule schedule, DateTime now)
     {
-        var userIds = await _scheduleStudentRepo.AsQueryable()
+        var studentRows = await _scheduleStudentRepo.AsQueryable()
             .InnerJoin<Student>((ss, s) => ss.StudentId == s.Id)
             .Where((ss, s) => ss.ScheduleId == schedule.Id && ss.TenantId == schedule.TenantId && ss.IsDeleted == false)
-            .Select((ss, s) => s.UserId)
+            .Select((ss, s) => new { ss.StudentId, s.UserId })
             .ToListAsync();
 
-        var students = userIds.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToList();
-        var tasks = NotificationTaskHelper.BuildScheduleTasks(schedule, students, now);
+        var targetUserIds = studentRows
+            .Where(x => x.UserId.HasValue && x.UserId.Value > 0)
+            .Select(x => x.UserId!.Value)
+            .ToList();
+
+        // 授课老师
+        var teacherUserId = await _teacherRepo.AsQueryable()
+            .Where(x => x.Id == schedule.TeacherId && x.TenantId == schedule.TenantId)
+            .Select(x => x.UserId)
+            .FirstAsync();
+        if (teacherUserId > 0)
+        {
+            targetUserIds.Add(teacherUserId);
+        }
+
+        // 绑定家长
+        var studentIds = studentRows.Select(x => x.StudentId).Where(x => x > 0).Distinct().ToList();
+        if (studentIds.Count > 0)
+        {
+            var parentUserIds = await _parentStudentRepo.AsQueryable()
+                .InnerJoin<Parent>((ps, p) => ps.ParentId == p.Id)
+                .Where((ps, p) =>
+                    studentIds.Contains(ps.StudentId) &&
+                    ps.TenantId == schedule.TenantId &&
+                    ps.IsDeleted == false &&
+                    ps.Status == (int)CommonStatus.Enabled &&
+                    p.TenantId == schedule.TenantId &&
+                    p.IsDeleted == false &&
+                    p.UserId > 0)
+                .Select((ps, p) => p.UserId)
+                .Distinct()
+                .ToListAsync();
+            targetUserIds.AddRange(parentUserIds);
+        }
+
+        var tasks = NotificationTaskHelper.BuildScheduleTasks(schedule, targetUserIds.Distinct(), now);
 
         if (tasks.Count > 0)
         {

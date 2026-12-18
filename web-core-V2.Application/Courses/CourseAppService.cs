@@ -326,7 +326,13 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
 
         foreach (var row in schedRows)
         {
-            if (row.Status == 4)
+            // 已调走的原课次（Rescheduled=5）已在新日期生成新课次，不重复计入日历与统计
+            if (row.Status == (int)ScheduleStatus.Rescheduled)
+            {
+                continue;
+            }
+
+            if (row.Status == (int)ScheduleStatus.Cancelled || row.Status == (int)ScheduleStatus.Leave)
             {
                 dto.CancelledLessons++;
                 continue;
@@ -336,9 +342,8 @@ public sealed class CourseAppService : ICourseAppService, IDynamicApiController,
             var cstEnd = row.EndTime.AddHours(8);
             var dateKey = cstStart.ToString("yyyy-MM-dd");
 
-            var mins = (decimal)(row.EndTime - row.StartTime).TotalMinutes;
-            if (mins <= 0) mins = row.DurationMinutes > 0 ? row.DurationMinutes : 60m;
-            var lessonHours = Math.Round(mins / 60m, 2);
+            // 业务规则：1 课时 = 1 节课（不按分钟/小时折算）
+            const decimal lessonHours = 1m;
 
             var participants = stuBySchedule.TryGetValue(row.ScheduleId, out var pList) ? pList : [];
             // Status != 2 (非请假) 计入正常上课与计费

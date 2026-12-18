@@ -29,6 +29,9 @@ public interface IWeChatService
     /// <summary>手机号授权 code 换用户手机号（小程序 open-type="getPhoneNumber"）</summary>
     Task<string> GetPhoneNumberAsync(string phoneCode, CancellationToken cancellationToken = default);
 
+    /// <summary>根据业务模板码解析微信真实订阅模板 ID</summary>
+    string? ResolveTemplateId(string templateCode);
+
     /// <summary>发送订阅消息（必须以订阅授权为前提）</summary>
     Task<bool> SendSubscribeMessageAsync(
         string openId,
@@ -36,6 +39,39 @@ public interface IWeChatService
         IDictionary<string, object> data,
         string? page = null,
         CancellationToken cancellationToken = default);
+}
+
+/// <summary>微信订阅消息字段值格式化工具（防 47003 参数校验失败）</summary>
+public static class WeChatTemplateValue
+{
+    /// <summary>thing 类型：最多 20 个字符，不能空</summary>
+    public static object Thing(string? raw, string fallback = "无", int maxLen = 20)
+    {
+        var s = (raw ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+        if (string.IsNullOrEmpty(s))
+        {
+            s = fallback;
+        }
+        if (s.Length > maxLen)
+        {
+            s = s[..(maxLen - 1)] + "…";
+        }
+        return new { value = s };
+    }
+
+    /// <summary>time 类型：24 小时制时间，如 2026-12-18 19:00</summary>
+    public static object Time(DateTime cnTime) => new { value = cnTime.ToString("yyyy-MM-dd HH:mm") };
+
+    /// <summary>number 类型：纯数字或小数</summary>
+    public static object Number(decimal? num) => new { value = (num ?? 0m).ToString("0.##") };
+
+    /// <summary>phrase 类型：5 个以内纯汉字</summary>
+    public static object Phrase(string? raw, string fallback = "已完成")
+    {
+        var chars = (raw ?? string.Empty).Where(c => c >= 0x4E00 && c <= 0x9FFF).Take(5).ToArray();
+        var s = chars.Length > 0 ? new string(chars) : fallback;
+        return new { value = s };
+    }
 }
 
 public sealed class WeChatService : IWeChatService
@@ -188,6 +224,42 @@ public sealed class WeChatService : IWeChatService
         return phone.Trim();
     }
 
+    private static readonly Dictionary<string, string> DefaultTemplates = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [AppConstants.TemplateCode.ScheduleReminder] = "tX97UDM70Wq5_WwgJJ7364s24yinYmGviCUkgthzu6w",
+        [AppConstants.TemplateCode.ScheduleChanged] = "tX97UDM70Wq5_WwgJJ7364s24yinYmGviCUkgthzu6w",
+        [AppConstants.TemplateCode.ScheduleOvertime] = "tX97UDM70Wq5_WwgJJ7364s24yinYmGviCUkgthzu6w",
+        [AppConstants.TemplateCode.HomeworkAssigned] = "73I4OZl3tv1E1dbf8kZcd1a6vgjhubxt8eAIbnG9KQs",
+        [AppConstants.TemplateCode.HomeworkReviewed] = "oe6iAU1PUIXqHOz7bdLWdQdQStZCVm07cvGXSjsFj_A",
+        [AppConstants.TemplateCode.AttendanceResult] = "J-l5pLlEBHUcOfnJMuoGZpSnT2k1OZ_IlRUauPq7Qk0"
+    };
+
+    public string? ResolveTemplateId(string templateCode)
+    {
+        if (string.IsNullOrWhiteSpace(templateCode))
+        {
+            return null;
+        }
+
+        if (_options.Templates is not null &&
+            _options.Templates.TryGetValue(templateCode, out var configured) &&
+            !string.IsNullOrWhiteSpace(configured))
+        {
+            return configured.Trim();
+        }
+
+        if (DefaultTemplates.TryGetValue(templateCode, out var fallback) &&
+            !string.IsNullOrWhiteSpace(fallback))
+        {
+            return fallback;
+        }
+
+        // 若传入的本身就是微信真实模板 ID（非全大写内部编码），直接透传
+        return templateCode.Contains('_') && templateCode == templateCode.ToUpperInvariant()
+            ? null
+            : templateCode.Trim();
+    }
+
     public async Task<bool> SendSubscribeMessageAsync(
         string openId,
         string templateCode,
@@ -195,9 +267,16 @@ public sealed class WeChatService : IWeChatService
         string? page = null,
         CancellationToken cancellationToken = default)
     {
+        var realTemplateId = ResolveTemplateId(templateCode);
+        if (string.IsNullOrWhiteSpace(realTemplateId))
+        {
+            _logger.LogWarning("[微信推送-跳过] 未找到模板映射 templateCode={TemplateCode}", templateCode);
+            return false;
+        }
+
         if (!IsConfigured || string.IsNullOrWhiteSpace(openId))
         {
-            _logger.LogInformation("[微信推送-跳过/模拟] openId={OpenId} template={Template}", openId, templateCode);
+            _logger.LogInformation("[微信推送-跳过/模拟] openId={OpenId} template={Template} ({RealId})", openId, templateCode, realTemplateId);
             return !IsConfigured;
         }
 
@@ -211,8 +290,9 @@ public sealed class WeChatService : IWeChatService
         var payload = new
         {
             touser = openId,
-            template_id = templateCode,
+            template_id = realTemplateId,
             page,
+            miniprogram_state = string.IsNullOrWhiteSpace(_options.MiniProgramState) ? "formal" : _options.MiniProgramState,
             lang = "zh_CN",
             data
         };

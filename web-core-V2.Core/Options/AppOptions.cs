@@ -79,6 +79,12 @@ public sealed class WeChatOptions : IConfigurableOptions
     public string AppId { get; set; } = string.Empty;
 
     public string AppSecret { get; set; } = string.Empty;
+
+    /// <summary>跳转小程序类型：developer（开发版）/ trial（体验版）/ formal（正式版）</summary>
+    public string MiniProgramState { get; set; } = "formal";
+
+    /// <summary>业务模板码（AppConstants.TemplateCode）→ 微信真实订阅模板 ID</summary>
+    public Dictionary<string, string> Templates { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class WeatherOptions : IConfigurableOptions

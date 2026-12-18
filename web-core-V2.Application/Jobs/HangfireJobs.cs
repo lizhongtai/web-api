@@ -63,6 +63,7 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
         var notificationSubscriptionRepo = scope.ServiceProvider.GetRequiredService<IRepository<NotificationSubscription>>();
         var sysUserRepo = scope.ServiceProvider.GetRequiredService<IRepository<SysUser>>();
         var scheduleRepo = scope.ServiceProvider.GetRequiredService<IRepository<Schedule>>();
+        var courseRepo = scope.ServiceProvider.GetRequiredService<IRepository<Course>>();
         var weChat = scope.ServiceProvider.GetRequiredService<IWeChatService>();
         var writer = scope.ServiceProvider.GetRequiredService<IMessageWriter>();
 
@@ -80,6 +81,7 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
                 notificationSubscriptionRepo,
                 sysUserRepo,
                 scheduleRepo,
+                courseRepo,
                 weChat,
                 writer,
                 task,
@@ -92,14 +94,20 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
         IRepository<NotificationSubscription> notificationSubscriptionRepo,
         IRepository<SysUser> sysUserRepo,
         IRepository<Schedule> scheduleRepo,
+        IRepository<Course> courseRepo,
         IWeChatService weChat,
         IMessageWriter writer,
         NotificationTask task,
         DateTime now)
     {
         // 未授权订阅消息时不发送微信，仅写站内信（doc 31 / doc 53.6）
+        // 注：超时未结课提醒复用课前提醒订阅开关
+        var subCode = task.TemplateCode == AppConstants.TemplateCode.ScheduleOvertime
+            ? AppConstants.TemplateCode.ScheduleReminder
+            : task.TemplateCode;
+
         var subscription = await notificationSubscriptionRepo.AsQueryable()
-            .Where(x => x.UserId == task.UserId && x.TemplateCode == task.TemplateCode &&
+            .Where(x => x.UserId == task.UserId && x.TemplateCode == subCode &&
                         x.Status == (int)CommonStatus.Enabled && x.IsDeleted == false)
             .FirstAsync();
 
@@ -111,14 +119,34 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
             ? await scheduleRepo.AsQueryable().Where(x => x.Id == task.ScheduleId!.Value).FirstAsync()
             : null;
 
+        var courseName = schedule is not null
+            ? await courseRepo.AsQueryable().Where(x => x.Id == schedule.CourseId).Select(x => x.CourseName).FirstAsync()
+            : null;
+
         try
         {
-            if (subscription is not null && user?.OpenId is not null)
+            if (subscription is not null && !string.IsNullOrWhiteSpace(user?.OpenId) && schedule is not null)
             {
+                var startCn = schedule.StartTime.AddHours(8);
+                var endCn = schedule.EndTime.AddHours(8);
+                var remark = task.TemplateCode == AppConstants.TemplateCode.ScheduleOvertime
+                    ? "课程已超时未结束，请及时结课"
+                    : "课程即将开始，请做好准备";
+
+                var payload = new Dictionary<string, object>
+                {
+                    ["thing12"] = WeChatTemplateValue.Thing(courseName, "排课提醒"),
+                    ["thing3"] = WeChatTemplateValue.Thing(schedule.Location, "待定教室"),
+                    ["time19"] = WeChatTemplateValue.Time(startCn),
+                    ["time20"] = WeChatTemplateValue.Time(endCn),
+                    ["thing4"] = WeChatTemplateValue.Thing(remark)
+                };
+
                 await weChat.SendSubscribeMessageAsync(
                     user.OpenId,
                     task.TemplateCode,
-                    new Dictionary<string, object> { ["thing1"] = new { value = BuildContent(task.TemplateCode, schedule) } });
+                    payload,
+                    page: $"pages/lesson-detail/lesson-detail?id={schedule.Id}");
             }
 
             task.Status = (int)NotificationStatus.Sent;

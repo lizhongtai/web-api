@@ -12,6 +12,7 @@ using web_core_V2.Core.Domain.Enums;
 using web_core_V2.Core.Infrastructure.Redis;
 using web_core_V2.Core.Infrastructure.Repositories;
 using web_core_V2.Core.Infrastructure.Support;
+using web_core_V2.Core.Infrastructure.WeChat;
 
 namespace web_core_V2.Application.Attendances;
 
@@ -272,6 +273,36 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
                 $"「{courseName}」{ToChinaTime(schedule.StartTime):MM-dd HH:mm} {statusText}",
                 RelatedType.Schedule,
                 schedule.Id);
+
+            // 微信订阅消息：签到结果（家长 + 学生）
+            var stuUserId = await _studentRepo.AsQueryable()
+                .Where(x => x.Id == studentId && x.TenantId == CurrentUser.TenantId)
+                .Select(x => x.UserId)
+                .FirstAsync();
+            var signWxData = new Dictionary<string, object>
+            {
+                ["thing6"] = WeChatTemplateValue.Thing(courseName, "课程签到"),
+                ["thing49"] = WeChatTemplateValue.Thing(studentName, "学员"),
+                ["phrase1"] = WeChatTemplateValue.Phrase(statusText, "已签到"),
+                ["time52"] = WeChatTemplateValue.Time(ToChinaTime(schedule.StartTime)),
+                ["thing20"] = WeChatTemplateValue.Thing(schedule.Location, "课堂考勤已更新")
+            };
+            var signPage = $"pages/lesson-detail/lesson-detail?id={schedule.Id}";
+            await _messageWriter.SendWeChatSubscribeToParentsAsync(
+                CurrentUser.TenantId,
+                [studentId],
+                AppConstants.TemplateCode.AttendanceResult,
+                signWxData,
+                page: signPage);
+            if (stuUserId is > 0)
+            {
+                await _messageWriter.SendWeChatSubscribeAsync(
+                    CurrentUser.TenantId,
+                    [stuUserId.Value],
+                    AppConstants.TemplateCode.AttendanceResult,
+                    signWxData,
+                    page: signPage);
+            }
         }
 
         return await ToDtoAsync(attendance, studentId);
@@ -548,10 +579,8 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
                 return;
             }
 
-            var hoursToUse = schedule.StartTime != default && schedule.EndTime > schedule.StartTime
-                ? Math.Round((decimal)(schedule.EndTime - schedule.StartTime).TotalHours, 2)
-                : 1m;
-            hoursToUse = Math.Min(hoursToUse, account.RemainingHours);
+            // 业务规则：1 课时 = 1 节课（不按分钟/小时折算）
+            var hoursToUse = Math.Min(1m, account.RemainingHours);
             if (hoursToUse <= 0m)
             {
                 return;

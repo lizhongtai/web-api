@@ -9,6 +9,7 @@ using web_core_V2.Core.Domain.Constants;
 using web_core_V2.Core.Domain.Entities;
 using web_core_V2.Core.Domain.Enums;
 using web_core_V2.Core.Infrastructure.Repositories;
+using web_core_V2.Core.Infrastructure.WeChat;
 
 namespace web_core_V2.Application.Messages;
 
@@ -20,16 +21,18 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
     private readonly IRepository<Message> _messageRepo;
     private readonly IRepository<MessageRead> _messageReadRepo;
     private readonly IRepository<NotificationSubscription> _notificationSubscriptionRepo;
+    private readonly IWeChatService _weChat;
 
     public MessageAppService(
         IRepository<Message> messageRepo,
         IRepository<MessageRead> messageReadRepo,
-        IRepository<NotificationSubscription> notificationSubscriptionRepo)
+        IRepository<NotificationSubscription> notificationSubscriptionRepo,
+        IWeChatService weChat)
     {
         _messageRepo = messageRepo;
         _messageReadRepo = messageReadRepo;
         _notificationSubscriptionRepo = notificationSubscriptionRepo;
-
+        _weChat = weChat;
     }
 
     [Route("/api/messages")]
@@ -170,6 +173,7 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
         return new SubscriptionDto
         {
             TemplateCode = templateCode,
+            WeChatTemplateId = _weChat.ResolveTemplateId(templateCode),
             Name = label.Name,
             Description = label.Description,
             Enabled = entity?.Status == (int)CommonStatus.Enabled,

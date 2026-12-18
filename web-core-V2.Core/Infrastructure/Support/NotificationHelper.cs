@@ -2,6 +2,7 @@ using web_core_V2.Core.Domain.Constants;
 using web_core_V2.Core.Domain.Entities;
 using web_core_V2.Core.Domain.Enums;
 using web_core_V2.Core.Infrastructure.Repositories;
+using web_core_V2.Core.Infrastructure.WeChat;
 
 namespace web_core_V2.Core.Infrastructure.Support;
 
@@ -54,25 +55,55 @@ public interface IMessageWriter
         string? content = null,
         RelatedType relatedType = RelatedType.None,
         long? relatedId = null);
+
+    /// <summary>
+    /// 按用户 Id 批量发送微信订阅消息（仅发送给已开启该模板订阅且绑定 OpenId 的用户，失败自动吞掉不阻断主业务）
+    /// </summary>
+    Task SendWeChatSubscribeAsync(
+        long tenantId,
+        IEnumerable<long> userIds,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null);
+
+    /// <summary>按学生档案批量发送微信订阅消息给对应家长</summary>
+    Task SendWeChatSubscribeToParentsAsync(
+        long tenantId,
+        IEnumerable<long> studentIds,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null);
 }
 
 /// <summary>
-/// 站内信写入工具（显式注入 Student / ParentStudent / Message 仓储）
+/// 站内信与微信订阅消息写入工具
 /// </summary>
 public sealed class MessageWriter : IMessageWriter
 {
     private readonly IRepository<Student> _students;
     private readonly IRepository<ParentStudent> _parentStudents;
     private readonly IRepository<Message> _messages;
+    private readonly IRepository<NotificationSubscription> _subscriptions;
+    private readonly IRepository<SysUser> _sysUsers;
+    private readonly IWeChatService _weChat;
+    private readonly ILogger<MessageWriter> _logger;
 
     public MessageWriter(
         IRepository<Student> students,
         IRepository<ParentStudent> parentStudents,
-        IRepository<Message> messages)
+        IRepository<Message> messages,
+        IRepository<NotificationSubscription> subscriptions,
+        IRepository<SysUser> sysUsers,
+        IWeChatService weChat,
+        ILogger<MessageWriter> logger)
     {
         _students = students;
         _parentStudents = parentStudents;
         _messages = messages;
+        _subscriptions = subscriptions;
+        _sysUsers = sysUsers;
+        _weChat = weChat;
+        _logger = logger;
     }
 
     public async Task<long> SendToStudentAsync(
@@ -213,6 +244,99 @@ public sealed class MessageWriter : IMessageWriter
 
         await _messages.InsertRangeAsync(messages);
         return messages.Count;
+    }
+
+    public async Task SendWeChatSubscribeAsync(
+        long tenantId,
+        IEnumerable<long> userIds,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null)
+    {
+        var ids = userIds.Where(x => x > 0).Distinct().ToList();
+        if (ids.Count == 0 || string.IsNullOrWhiteSpace(templateCode))
+        {
+            return;
+        }
+
+        try
+        {
+            // 仅推送给已开启该模板订阅的用户
+            var enabledUserIds = await _subscriptions.AsQueryable()
+                .Where(x => ids.Contains(x.UserId) &&
+                            x.TemplateCode == templateCode &&
+                            x.Status == (int)CommonStatus.Enabled &&
+                            x.IsDeleted == false)
+                .Select(x => x.UserId)
+                .Distinct()
+                .ToListAsync();
+
+            if (enabledUserIds.Count == 0)
+            {
+                return;
+            }
+
+            var users = await _sysUsers.AsQueryable()
+                .Where(x => enabledUserIds.Contains(x.Id) &&
+                            x.IsDeleted == false &&
+                            !string.IsNullOrEmpty(x.OpenId))
+                .Select(x => new { x.Id, x.OpenId })
+                .ToListAsync();
+
+            foreach (var u in users)
+            {
+                if (string.IsNullOrWhiteSpace(u.OpenId))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await _weChat.SendSubscribeMessageAsync(u.OpenId, templateCode, data, page);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "发送微信订阅消息失败 userId={UserId} template={Template}", u.Id, templateCode);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "批量发送微信订阅消息异常 template={Template}", templateCode);
+        }
+    }
+
+    public async Task SendWeChatSubscribeToParentsAsync(
+        long tenantId,
+        IEnumerable<long> studentIds,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null)
+    {
+        var ids = studentIds.Where(x => x > 0).Distinct().ToList();
+        if (ids.Count == 0)
+        {
+            return;
+        }
+
+        var parentUserIds = await _parentStudents.AsQueryable()
+            .InnerJoin<Parent>((ps, p) => ps.ParentId == p.Id)
+            .Where((ps, p) =>
+                ids.Contains(ps.StudentId) &&
+                ps.TenantId == tenantId &&
+                ps.IsDeleted == false &&
+                ps.Status == (int)CommonStatus.Enabled &&
+                p.TenantId == tenantId &&
+                p.IsDeleted == false &&
+                p.UserId > 0)
+            .Select((ps, p) => p.UserId)
+            .Distinct()
+            .ToListAsync();
+
+        if (parentUserIds.Count > 0)
+        {
+            await SendWeChatSubscribeAsync(tenantId, parentUserIds, templateCode, data, page);
+        }
     }
 }
 

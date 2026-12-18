@@ -11,6 +11,7 @@ using web_core_V2.Core.Domain.Entities;
 using web_core_V2.Core.Domain.Enums;
 using web_core_V2.Core.Infrastructure.Repositories;
 using web_core_V2.Core.Infrastructure.Support;
+using web_core_V2.Core.Infrastructure.WeChat;
 using System.Text.Json;
 
 namespace web_core_V2.Application.Schedules;
@@ -317,21 +318,6 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             "课程已取消",
             $"{ToChinaTime(schedule.StartTime):yyyy-MM-dd HH:mm} 的课程已取消：{reason}",
             AppConstants.TemplateCode.ScheduleChanged);
-
-        // 家长端同步通知（取消原因一并送达，避免家长只在学生端看到）
-        var studentIds = await _scheduleStudentRepo.AsQueryable()
-            .Where(x => x.ScheduleId == schedule.Id && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
-            .Select(x => x.StudentId)
-            .ToListAsync();
-
-        await _messageWriter.SendToParentsOfStudentsAsync(
-            CurrentUser.TenantId,
-            studentIds,
-            MessageType.ScheduleChange,
-            "课程已取消",
-            $"{ToChinaTime(schedule.StartTime):yyyy-MM-dd HH:mm} 的课程已取消：{reason}",
-            RelatedType.Schedule,
-            schedule.Id);
     }
 
     /// <summary>调课：不覆盖原课程，新增一条 SourceType=Rescheduled 的实例（doc 12）
@@ -702,7 +688,7 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
 
     private async Task ScheduleRemindersAsync(Schedule schedule)
     {
-        var userIds = await GetScheduleParticipantUserIdsAsync(schedule, onlyStudents: true);
+        var userIds = await GetScheduleParticipantUserIdsAsync(schedule, onlyStudents: false, includeParents: true);
         var tasks = NotificationTaskHelper.BuildScheduleTasks(schedule, userIds, DateTime.UtcNow);
         if (tasks.Count > 0)
         {
@@ -727,15 +713,21 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             .ExecuteCommandAsync();
     }
 
-    private async Task<List<long>> GetScheduleParticipantUserIdsAsync(Schedule schedule, bool onlyStudents)
+    private async Task<List<long>> GetScheduleParticipantUserIdsAsync(
+        Schedule schedule,
+        bool onlyStudents,
+        bool includeParents = false)
     {
-        var userIds = await _scheduleStudentRepo.AsQueryable()
+        var studentRows = await _scheduleStudentRepo.AsQueryable()
             .InnerJoin<Student>((ss, s) => ss.StudentId == s.Id)
             .Where((ss, s) => ss.ScheduleId == schedule.Id && ss.TenantId == CurrentUser.TenantId && ss.IsDeleted == false)
-            .Select((ss, s) => s.UserId)
+            .Select((ss, s) => new { ss.StudentId, s.UserId })
             .ToListAsync();
 
-        var result = userIds.Where(x => x.HasValue).Select(x => x!.Value).ToList();
+        var result = studentRows
+            .Where(x => x.UserId.HasValue && x.UserId.Value > 0)
+            .Select(x => x.UserId!.Value)
+            .ToList();
 
         if (!onlyStudents)
         {
@@ -750,6 +742,29 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             }
         }
 
+        if (includeParents)
+        {
+            var studentIds = studentRows.Select(x => x.StudentId).Where(x => x > 0).Distinct().ToList();
+            if (studentIds.Count > 0)
+            {
+                var parentUserIds = await _parentStudentRepo.AsQueryable()
+                    .InnerJoin<Parent>((ps, p) => ps.ParentId == p.Id)
+                    .Where((ps, p) =>
+                        studentIds.Contains(ps.StudentId) &&
+                        ps.TenantId == CurrentUser.TenantId &&
+                        ps.IsDeleted == false &&
+                        ps.Status == (int)CommonStatus.Enabled &&
+                        p.TenantId == CurrentUser.TenantId &&
+                        p.IsDeleted == false &&
+                        p.UserId > 0)
+                    .Select((ps, p) => p.UserId)
+                    .Distinct()
+                    .ToListAsync();
+
+                result.AddRange(parentUserIds);
+            }
+        }
+
         return result.Distinct().ToList();
     }
 
@@ -760,7 +775,8 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
         string content,
         string? templateCode = null)
     {
-        var userIds = await GetScheduleParticipantUserIdsAsync(schedule, onlyStudents: true);
+        // 课程变更通知同步覆盖：学生 + 授课老师 + 绑定家长
+        var userIds = await GetScheduleParticipantUserIdsAsync(schedule, onlyStudents: false, includeParents: true);
         try
         {
             await _messageWriter.SendToManyAsync(
@@ -775,6 +791,30 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "发送站内信失败 {ScheduleId}", schedule.Id);
+        }
+
+        if (!string.IsNullOrWhiteSpace(templateCode) && userIds.Count > 0)
+        {
+            var courseName = await _courseRepo.AsQueryable()
+                .Where(x => x.Id == schedule.CourseId && x.TenantId == CurrentUser.TenantId)
+                .Select(x => x.CourseName)
+                .FirstAsync();
+
+            var wxData = new Dictionary<string, object>
+            {
+                ["thing12"] = WeChatTemplateValue.Thing(courseName, "课程通知"),
+                ["thing3"] = WeChatTemplateValue.Thing(schedule.Location, "待定教室"),
+                ["time19"] = WeChatTemplateValue.Time(ToChinaTime(schedule.StartTime)),
+                ["time20"] = WeChatTemplateValue.Time(ToChinaTime(schedule.EndTime)),
+                ["thing4"] = WeChatTemplateValue.Thing(title, "课程变更")
+            };
+
+            await _messageWriter.SendWeChatSubscribeAsync(
+                CurrentUser.TenantId,
+                userIds,
+                templateCode,
+                wxData,
+                page: $"pages/lesson-detail/lesson-detail?id={schedule.Id}");
         }
     }
 
@@ -1719,6 +1759,45 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             _sqlSugarClient.AsTenant().RollbackTran();
             throw;
         }
+
+        // 微信订阅消息：请假审批结果（学生 + 家长）
+        if (schedule is not null)
+        {
+            var courseName = await _courseRepo.AsQueryable()
+                .Where(x => x.Id == schedule.CourseId && x.TenantId == CurrentUser.TenantId)
+                .Select(x => x.CourseName)
+                .FirstAsync();
+            var stuInfo = await _studentRepo.AsQueryable()
+                .Where(x => x.Id == leave.StudentId && x.TenantId == CurrentUser.TenantId)
+                .Select(x => new { x.UserId, x.RealName })
+                .FirstAsync();
+
+            var leaveWxData = new Dictionary<string, object>
+            {
+                ["thing6"] = WeChatTemplateValue.Thing(courseName, "请假审批"),
+                ["thing49"] = WeChatTemplateValue.Thing(stuInfo?.RealName, "学员"),
+                ["phrase1"] = WeChatTemplateValue.Phrase(input.Approved ? "请假已通过" : "请假已驳回"),
+                ["time52"] = WeChatTemplateValue.Time(ToChinaTime(schedule.StartTime)),
+                ["thing20"] = WeChatTemplateValue.Thing(input.ApproveRemark, input.Approved ? "请假申请已批准" : "请假申请未通过")
+            };
+            var leavePage = $"pages/lesson-detail/lesson-detail?id={schedule.Id}";
+            if (stuInfo?.UserId is > 0)
+            {
+                await _messageWriter.SendWeChatSubscribeAsync(
+                    CurrentUser.TenantId,
+                    [stuInfo.UserId.Value],
+                    AppConstants.TemplateCode.AttendanceResult,
+                    leaveWxData,
+                    page: leavePage);
+            }
+            await _messageWriter.SendWeChatSubscribeToParentsAsync(
+                CurrentUser.TenantId,
+                [leave.StudentId],
+                AppConstants.TemplateCode.AttendanceResult,
+                leaveWxData,
+                page: leavePage);
+        }
+
             return true;
     }
 
@@ -2092,12 +2171,8 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             return;
         }
 
-        var hoursToUse = 1m;
-        if (schedule.StartTime != default && schedule.EndTime > schedule.StartTime)
-        {
-            hoursToUse = Math.Round((decimal)(schedule.EndTime - schedule.StartTime).TotalHours, 2);
-            hoursToUse = Math.Min(hoursToUse, account.RemainingHours);
-        }
+        // 业务规则：1 课时 = 1 节课（不按分钟/小时折算）
+        var hoursToUse = Math.Min(1m, account.RemainingHours);
 
         if (hoursToUse <= 0)
         {

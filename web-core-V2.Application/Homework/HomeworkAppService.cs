@@ -11,6 +11,7 @@ using web_core_V2.Core.Domain.Entities;
 using web_core_V2.Core.Domain.Enums;
 using web_core_V2.Core.Infrastructure.Repositories;
 using web_core_V2.Core.Infrastructure.Support;
+using web_core_V2.Core.Infrastructure.WeChat;
 
 namespace web_core_V2.Application.Homeworks;
 
@@ -559,6 +560,42 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                 RelatedType.Homework,
                 homeworkId);
         }
+
+        // 教师端通知
+        var teacherInfo = await _teacherRepo.AsQueryable()
+            .Where(x => x.Id == homework.TeacherId && x.TenantId == CurrentUser.TenantId)
+            .Select(x => new { x.UserId, x.RealName })
+            .FirstAsync();
+        var teacherUserId = teacherInfo?.UserId ?? 0;
+        if (teacherUserId > 0)
+        {
+            await _messageWriter.SendAsync(
+                CurrentUser.TenantId,
+                teacherUserId,
+                MessageType.Homework,
+                "作业布置成功",
+                $"已向 {toAdd.Count} 名学生布置作业：《{homework.Title}》",
+                RelatedType.Homework,
+                homeworkId);
+        }
+
+        // 微信订阅消息：作业布置（学生 + 家长 + 老师）
+        var assignWxUsers = studentUserIds.Concat(allParentUserIds).ToList();
+        if (teacherUserId > 0) assignWxUsers.Add(teacherUserId);
+        var effectiveDeadline = (deadline ?? homework.Deadline ?? DateTime.UtcNow.AddDays(1)).AddHours(8);
+        var assignWxData = new Dictionary<string, object>
+        {
+            ["thing1"] = WeChatTemplateValue.Thing(homework.Title, "新作业"),
+            ["time5"] = WeChatTemplateValue.Time(effectiveDeadline),
+            ["thing18"] = WeChatTemplateValue.Thing(teacherInfo?.RealName, "任课老师"),
+            ["thing6"] = WeChatTemplateValue.Thing("请按时完成并提交")
+        };
+        await _messageWriter.SendWeChatSubscribeAsync(
+            CurrentUser.TenantId,
+            assignWxUsers,
+            AppConstants.TemplateCode.HomeworkAssigned,
+            assignWxData,
+            page: $"pages/homework-detail/homework-detail?id={homeworkId}");
 
         return toAdd.Count;
     }
@@ -1497,6 +1534,47 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             $"《{homework.Title}》已被老师批改{(input.Score.HasValue ? (homework.MaxScore is > 5 ? $"，得分 {input.Score} 分" : $"，评价 {input.Score} 星") : "")}",
             RelatedType.Homework,
             homework.Id);
+
+        // 教师端通知
+        var teacherUserId = await _teacherRepo.AsQueryable()
+            .Where(x => x.Id == homework.TeacherId && x.TenantId == CurrentUser.TenantId)
+            .Select(x => x.UserId)
+            .FirstAsync();
+        if (teacherUserId > 0)
+        {
+            await _messageWriter.SendAsync(
+                CurrentUser.TenantId,
+                teacherUserId,
+                MessageType.Homework,
+                "作业已批改",
+                $"已完成《{homework.Title}》的作业批改{(input.Score.HasValue ? (homework.MaxScore is > 5 ? $"，得分 {input.Score} 分" : $"，评价 {input.Score} 星") : "")}",
+                RelatedType.Homework,
+                homework.Id);
+        }
+
+        // 微信订阅消息：作业批改（学生 + 家长 + 老师）
+        var stuInfo = await _studentRepo.AsQueryable()
+            .Where(x => x.Id == homeworkStudent.StudentId && x.TenantId == CurrentUser.TenantId)
+            .Select(x => new { x.UserId, x.RealName })
+            .FirstAsync();
+        var reviewParentIds = await _parentLookup.GetParentUserIdsAsync(homeworkStudent.StudentId);
+        var reviewWxUsers = new List<long>(reviewParentIds);
+        if (stuInfo?.UserId is > 0) reviewWxUsers.Add(stuInfo.UserId.Value);
+        if (teacherUserId > 0) reviewWxUsers.Add(teacherUserId);
+
+        var reviewWxData = new Dictionary<string, object>
+        {
+            ["thing1"] = WeChatTemplateValue.Thing(homework.Title, "作业批改"),
+            ["thing6"] = WeChatTemplateValue.Thing(stuInfo?.RealName, "学员"),
+            ["number4"] = WeChatTemplateValue.Number(input.Score),
+            ["thing7"] = WeChatTemplateValue.Thing(input.Comment, "已完成批改，点击查看详情")
+        };
+        await _messageWriter.SendWeChatSubscribeAsync(
+            CurrentUser.TenantId,
+            reviewWxUsers,
+            AppConstants.TemplateCode.HomeworkReviewed,
+            reviewWxData,
+            page: $"pages/homework-detail/homework-detail?id={homework.Id}");
             return true;
     }
 

@@ -67,6 +67,9 @@ public sealed class SubscriptionDto
 {
     public string TemplateCode { get; set; } = string.Empty;
 
+    /// <summary>微信真实订阅模板 ID（供小程序调用 wx.requestSubscribeMessage）</summary>
+    public string? WeChatTemplateId { get; set; }
+
     /// <summary>模板中文名（小程序展示用，避免页面上出现英文模板码）</summary>
     public string Name { get; set; } = string.Empty;
 
