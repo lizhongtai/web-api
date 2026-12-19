@@ -13,7 +13,7 @@ namespace web_core_V2.Application.Poetry;
 [Authorize]
 public sealed class PoetryAppService : IPoetryAppService, IDynamicApiController, IScoped
 {
-    private const string UpstreamBase = "https://v1.hitokoto.cn/?c=k&encode=json";
+    private const string UpstreamBase = "https://v1.hitokoto.cn/?c=d&encode=json";
 
     private static readonly PoetrySentenceDto[] Fallbacks =
     [
