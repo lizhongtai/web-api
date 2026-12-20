@@ -152,15 +152,13 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
     public async Task<AttendanceDto> SignInAsync([FromBody] SignInInput input)
     {
         var now = DateTime.UtcNow;
-        var studentId = await ResolveStudentIdAsync(input.StudentId);
+        var isParentQrSign = CurrentUser.IsInRole(AppConstants.Role.Parent) &&
+                             !IsTeacherOrAdmin() &&
+                             input.SignInType == (int)SignInType.ParentQrCode;
+        var studentId = await ResolveStudentIdAsync(input.StudentId, allowParentQr: isParentQrSign);
         var schedule = await GetScheduleAsync(input.ScheduleId);
 
-        // 学生自己扫码/自助签到受时间窗限制（防止提前很久占位）；
-        // 老师/管理员代签（补签）只校验排课状态 —— 否则课后过了 SignInAfterMinutes
-        // 就再也补不了，而错误提示恰恰写着「请联系老师手动补签」。
-        // 没有微信号/手机的学生也只能靠老师代签，必须始终可用。
-        // ⚠️ 这里必须是「老师 / 管理员」白名单，而不是「非学生」——家长同样属于「非学生」，
-        // 用取反会把家长代孩子签到一并放行（家长端明确不可代签，见 EnsureNotParent）。
+        // 学生/家长扫码签到受时间窗限制；老师/管理员手动点名/补签豁免时间窗
         var isProxySignIn = IsTeacherOrAdmin();
         if (isProxySignIn && CurrentUser.IsInRole(AppConstants.Role.Teacher) &&
             !CurrentUser.IsAdmin &&
@@ -172,9 +170,9 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         EnsureScheduleSignable(schedule, now, isProxySignIn);
 
         var existing = await GetAttendanceAsync(input.ScheduleId, studentId);
-        if (existing is not null)
+        if (existing is not null && existing.Status != (int)AttendanceStatus.NotSigned)
         {
-            // 幂等：重复点击只返回同一条记录
+            // 幂等：已完成签到重复点击只返回同一条记录
             return await ToDtoAsync(existing, studentId);
         }
 
@@ -188,7 +186,7 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             throw BusinessException.Forbidden("该学生不在本节课的学生名单中");
         }
 
-        // 学生自助签到禁止客户端自填 Status（防止传入 Absent/Leave 逃避扣课时），仅老师/管理员代签可指定状态
+        // 学生/家长扫码禁止客户端自填 Status，仅老师/管理员代签可指定状态
         int status = isProxySignIn ? input.Status : (int)AttendanceStatus.Present;
         if (scheduleStudent?.Status == (int)ScheduleStudentStatus.Leave)
         {
@@ -199,28 +197,51 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             status = (int)AttendanceStatus.Late;
         }
 
-        var attendance = new Attendance
+        // 按操作者真实身份确定签到来源：老师/管理员=老师签到，家长扫码=家长扫码，学生=学生扫码/自助
+        var resolvedSignInType = isProxySignIn
+            ? (int)SignInType.Manual
+            : (isParentQrSign
+                ? (int)SignInType.ParentQrCode
+                : (input.SignInType == (int)SignInType.Self ? (int)SignInType.Self : (int)SignInType.QrCode));
+
+        var attendance = existing ?? new Attendance
         {
             ScheduleId = input.ScheduleId,
-            StudentId = studentId,
-            Status = status,
-            SignInTime = now,
-            SignInType = input.SignInType,
-            Remark = input.Remark,
-            OperatorId = CurrentUser.UserId
+            StudentId = studentId
         };
-        CurrentUser.FillCreate(attendance, CurrentUser.TenantId, CurrentUser.UserId);
+        attendance.Status = status;
+        attendance.SignInTime = now;
+        attendance.SignInType = resolvedSignInType;
+        attendance.Remark = input.Remark;
+        attendance.OperatorId = CurrentUser.UserId;
+        if (existing is null)
+        {
+            CurrentUser.FillCreate(attendance, CurrentUser.TenantId, CurrentUser.UserId);
+        }
+        else
+        {
+            CurrentUser.FillUpdate(attendance, CurrentUser.UserId);
+        }
 
         try
         {
             _sqlSugarClient.AsTenant().BeginTran();
             try
             {
-                attendance.Id = await _attendanceRepo.Insertable(attendance).ExecuteReturnBigIdentityAsync();
-                await WriteLogAsync(attendance.Id, null, status, null, now, input.Remark, CurrentUser.UserId);
+                if (existing is null)
+                {
+                    attendance.Id = await _attendanceRepo.Insertable(attendance).ExecuteReturnBigIdentityAsync();
+                }
+                else
+                {
+                    await _attendanceRepo.Updateable(attendance)
+                        .UpdateColumns(x => new { x.Status, x.SignInTime, x.SignInType, x.Remark, x.OperatorId, x.UpdatedTime, x.UpdatedUserId })
+                        .ExecuteCommandAsync();
+                }
+                await WriteLogAsync(attendance.Id, existing?.Status, status, existing?.SignInTime, now, input.Remark, CurrentUser.UserId);
 
                 // 事务内写发件箱，保证事件不丢（doc 11）
-                await _outbox.WriteAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: true), "Schedule");
+                await _outbox.WriteAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: existing is null, signInType: resolvedSignInType), "Schedule");
                 _sqlSugarClient.AsTenant().CommitTran();
             }
             catch
@@ -241,7 +262,7 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         }
 
         // 事务提交后再推送实时事件
-        await PublishAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: true));
+        await PublishAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: existing is null, signInType: resolvedSignInType));
 
         // 推给该学生的所有家长（签到/代签都会通知，家长端消息中心可见）
         if (_messageWriter is not null)
@@ -377,6 +398,13 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         attendance.Status = input.Status;
         attendance.Remark = input.Remark;
         attendance.OperatorId = CurrentUser.UserId;
+        // 老师手动将未签到改为已到课/迟到时，同步记录为「老师签到」并补齐签到时间
+        if (oldStatus == (int)AttendanceStatus.NotSigned &&
+            (input.Status == (int)AttendanceStatus.Present || input.Status == (int)AttendanceStatus.Late))
+        {
+            attendance.SignInTime ??= now;
+            attendance.SignInType = (int)SignInType.Manual;
+        }
         CurrentUser.FillUpdate(attendance, CurrentUser.UserId);
 
         IDistributedLockHandle? accountLock = null;
@@ -399,7 +427,7 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             try
             {
                 await _attendanceRepo.Updateable(attendance)
-                    .UpdateColumns(x => new { x.Status, x.Remark, x.OperatorId, x.UpdatedTime, x.UpdatedUserId })
+                    .UpdateColumns(x => new { x.Status, x.SignInTime, x.SignInType, x.Remark, x.OperatorId, x.UpdatedTime, x.UpdatedUserId })
                     .ExecuteCommandAsync();
 
                 await WriteLogAsync(attendance.Id, oldStatus, input.Status, oldTime, attendance.SignInTime, input.Reason, CurrentUser.UserId);
@@ -512,11 +540,23 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             .ToListAsync();
     }
 
-    private async Task<long> ResolveStudentIdAsync(long? inputStudentId)
+    private async Task<long> ResolveStudentIdAsync(long? inputStudentId, bool allowParentQr = false)
     {
-        // 家长在小程序里是「只读旁观」角色：能看课程/作业/讲解/反馈，但不能代替学生签到或签退。
-        // 签到主体只有两种——学生本人，或老师/管理员代签（doc 25）。
-        EnsureNotParent();
+        if (CurrentUser.IsInRole(AppConstants.Role.Parent) && !IsTeacherOrAdmin())
+        {
+            if (!allowParentQr)
+            {
+                throw BusinessException.Forbidden("家长请通过扫描课堂二维码为孩子签到");
+            }
+
+            var childIds = await _dataScope.GetMyChildIdsAsync();
+            if (!inputStudentId.HasValue || !childIds.Contains(inputStudentId.Value))
+            {
+                throw BusinessException.Forbidden("只能为自己绑定的孩子扫码签到");
+            }
+
+            return inputStudentId.Value;
+        }
 
         if (inputStudentId.HasValue)
         {
@@ -536,15 +576,11 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         return await _dataScope.RequireStudentIdAsync();
     }
 
-    /// <summary>
-    /// 家长账号不得执行任何签到 / 签退动作。
-    /// 家长有 Parent 档案但没有 Student 档案，若不显式拦截，传入 StudentId 时会被当成「代签」放行。
-    /// </summary>
     private void EnsureNotParent()
     {
         if (CurrentUser.IsInRole(AppConstants.Role.Parent))
         {
-            throw BusinessException.Forbidden("家长账号不能代为签到，请由学生本人扫码签到");
+            throw BusinessException.Forbidden("家长账号不可执行该操作");
         }
     }
 
@@ -767,7 +803,8 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         long studentId,
         int status,
         DateTime signInTime,
-        bool isNew)
+        bool isNew,
+        int signInType = (int)SignInType.Manual)
     {
         // 管理后台的「最近事件」需要可读描述：补学生名与课程名
         var studentName = await GetStudentNameAsync(studentId);
@@ -790,7 +827,8 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
                 studentName,
                 status = ((AttendanceStatus)status).ToString(),
                 signInTime,
-                signInType = "QrCode",
+                signInType = ((SignInType)signInType).ToString(),
+                signInTypeName = EnumDisplay.SignInTypeText(signInType),
                 isNew
             });
 
@@ -823,13 +861,13 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
     [Route("/api/attendance/qrcode/resolve")]
     [HttpPost]
     public Task<QrCodeResolveDto> ResolveQrCodeAsync([FromBody] QrCodeTokenInput input)
-        => _serviceProvider.GetRequiredService<QrCodeService>().ResolveAsync(input.Token);
+        => _serviceProvider.GetRequiredService<QrCodeService>().ResolveAsync(input.Token, input.StudentId);
 
     [Route("/api/attendance/qrcode/sign")]
     [HttpPost]
     [OperationLog("Attendance", "QrCodeSignIn")]
     public Task<AttendanceDto> SignByQrCodeAsync([FromBody] QrCodeTokenInput input)
-        => _serviceProvider.GetRequiredService<QrCodeService>().SignAsync(input.Token);
+        => _serviceProvider.GetRequiredService<QrCodeService>().SignAsync(input.Token, input.StudentId);
 
     [Route("/api/attendance/qrcode/disable")]
     [HttpPost]

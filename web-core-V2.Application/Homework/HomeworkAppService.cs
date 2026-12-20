@@ -595,7 +595,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             assignWxUsers,
             AppConstants.TemplateCode.HomeworkAssigned,
             assignWxData,
-            page: $"pages/homework-detail/homework-detail?id={homeworkId}");
+            page: $"pages/hw-detail/hw-detail?id={homeworkId}");
 
         return toAdd.Count;
     }
@@ -1574,7 +1574,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             reviewWxUsers,
             AppConstants.TemplateCode.HomeworkReviewed,
             reviewWxData,
-            page: $"pages/homework-detail/homework-detail?id={homework.Id}");
+            page: $"pages/hw-detail/hw-detail?id={homework.Id}");
             return true;
     }
 

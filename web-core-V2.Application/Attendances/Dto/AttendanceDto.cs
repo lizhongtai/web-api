@@ -52,6 +52,11 @@ public sealed class AttendanceDto
 
     public int SignInType { get; set; }
 
+    /// <summary>签到来源中文标识（老师签到 / 学生扫码 / 家长扫码；仅出勤/迟到返回）</summary>
+    public string SignInTypeName => Status is (int)AttendanceStatus.Present or (int)AttendanceStatus.Late
+        ? EnumDisplay.SignInTypeText(SignInType)
+        : string.Empty;
+
     public string? Remark { get; set; }
 }
 
@@ -128,6 +133,12 @@ public sealed class QrCodeResolveDto
 
     public string StudentName { get; set; } = string.Empty;
 
+    /// <summary>是否为家长扫码代签</summary>
+    public bool IsParentScan { get; set; }
+
+    /// <summary>家长在本节课内的全部绑定孩子（多娃同班时供切换选择）</summary>
+    public List<QrCodeCandidateStudentDto> CandidateStudents { get; set; } = [];
+
     public bool CanSign { get; set; }
 
     public string Message { get; set; } = string.Empty;
@@ -143,10 +154,22 @@ public static class QrCodeConstants
 
 
 
+public sealed class QrCodeCandidateStudentDto
+{
+    public long StudentId { get; set; }
+
+    public string StudentName { get; set; } = string.Empty;
+
+    public bool AlreadySigned { get; set; }
+}
+
 public sealed class QrCodeTokenInput
 {
     /// <summary>支持直接传 token，也支持传 teacherhub://attendance/{token}</summary>
     public string Token { get; set; } = string.Empty;
+
+    /// <summary>家长扫码时可选指定要签到的孩子 Id（不传时后端自动匹配本节课内未签到的孩子）</summary>
+    public long? StudentId { get; set; }
 }
 
 public sealed class QrCodeDisableInput

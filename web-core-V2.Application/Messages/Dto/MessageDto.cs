@@ -61,6 +61,20 @@ public sealed class MessageDto
 public sealed class SubscriptionInput
 {
     public List<string> TemplateCodes { get; set; } = [];
+
+    /// <summary>可选微信小程序 wx.login() code，用于顺带补绑 OpenId</summary>
+    public string? WxCode { get; set; }
+}
+
+public sealed class WeChatTestPushResultDto
+{
+    public bool Success { get; set; }
+
+    public bool HasOpenId { get; set; }
+
+    public int ErrorCode { get; set; }
+
+    public string Message { get; set; } = string.Empty;
 }
 
 public sealed class SubscriptionDto

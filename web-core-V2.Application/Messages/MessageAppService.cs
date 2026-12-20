@@ -21,18 +21,24 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
     private readonly IRepository<Message> _messageRepo;
     private readonly IRepository<MessageRead> _messageReadRepo;
     private readonly IRepository<NotificationSubscription> _notificationSubscriptionRepo;
+    private readonly IRepository<SysUser> _sysUserRepo;
     private readonly IWeChatService _weChat;
+    private readonly ILogger<MessageAppService> _logger;
 
     public MessageAppService(
         IRepository<Message> messageRepo,
         IRepository<MessageRead> messageReadRepo,
         IRepository<NotificationSubscription> notificationSubscriptionRepo,
-        IWeChatService weChat)
+        IRepository<SysUser> sysUserRepo,
+        IWeChatService weChat,
+        ILogger<MessageAppService> logger)
     {
         _messageRepo = messageRepo;
         _messageReadRepo = messageReadRepo;
         _notificationSubscriptionRepo = notificationSubscriptionRepo;
+        _sysUserRepo = sysUserRepo;
         _weChat = weChat;
+        _logger = logger;
     }
 
     [Route("/api/messages")]
@@ -248,6 +254,157 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
 
             await _notificationSubscriptionRepo.Insertable(entity).ExecuteCommandAsync();
         }
-            return true;
+        if (!string.IsNullOrWhiteSpace(input.WxCode))
+        {
+            await TryBindCurrentUserOpenIdAsync(input.WxCode);
+        }
+
+        return true;
+    }
+
+    /// <summary>向当前用户发送一条微信服务通知测试消息，并返回微信真实回执</summary>
+    [Route("/api/notification/test-wechat")]
+    [HttpPost]
+    public async Task<WeChatTestPushResultDto> TestWeChatSubscribeAsync([FromBody] SubscriptionInput? input)
+    {
+        if (!string.IsNullOrWhiteSpace(input?.WxCode))
+        {
+            await TryBindCurrentUserOpenIdAsync(input.WxCode);
+        }
+
+        var user = await _sysUserRepo.AsQueryable()
+            .Where(x => x.Id == CurrentUser.UserId && x.IsDeleted == false)
+            .FirstAsync();
+
+        if (user is null || string.IsNullOrWhiteSpace(user.OpenId))
+        {
+            return new WeChatTestPushResultDto
+            {
+                Success = false,
+                HasOpenId = false,
+                ErrorCode = -2,
+                Message = "当前账号未绑定微信 OpenId，请先保存一次订阅设置或使用微信手机号快捷登录"
+            };
+        }
+
+        var templateCode = input?.TemplateCodes?
+            .FirstOrDefault(c => !string.IsNullOrWhiteSpace(c) && TemplateLabels.ContainsKey(c))
+            ?? AppConstants.TemplateCode.ScheduleReminder;
+
+        var nowCn = DateTime.UtcNow.AddHours(8);
+        Dictionary<string, object> payload = templateCode switch
+        {
+            AppConstants.TemplateCode.HomeworkAssigned => new Dictionary<string, object>
+            {
+                ["thing1"] = WeChatTemplateValue.Thing("服务通知连通性测试"),
+                ["time5"] = WeChatTemplateValue.Time(nowCn.AddHours(24)),
+                ["thing18"] = WeChatTemplateValue.Thing("G课代表系统"),
+                ["thing6"] = WeChatTemplateValue.Thing("收到此消息即代表订阅正常")
+            },
+            AppConstants.TemplateCode.HomeworkReviewed => new Dictionary<string, object>
+            {
+                ["thing1"] = WeChatTemplateValue.Thing("服务通知连通性测试"),
+                ["thing6"] = WeChatTemplateValue.Thing(user.Nickname, "测试用户"),
+                ["number4"] = WeChatTemplateValue.Number(100),
+                ["thing7"] = WeChatTemplateValue.Thing("收到此消息即代表订阅正常")
+            },
+            AppConstants.TemplateCode.AttendanceResult => new Dictionary<string, object>
+            {
+                ["thing6"] = WeChatTemplateValue.Thing("服务通知连通性测试"),
+                ["thing49"] = WeChatTemplateValue.Thing(user.Nickname, "测试用户"),
+                ["phrase1"] = WeChatTemplateValue.Phrase("测试成功"),
+                ["time52"] = WeChatTemplateValue.Time(nowCn),
+                ["thing20"] = WeChatTemplateValue.Thing("收到此消息即代表订阅正常")
+            },
+            _ => new Dictionary<string, object>
+            {
+                ["thing12"] = WeChatTemplateValue.Thing("服务通知连通性测试"),
+                ["thing3"] = WeChatTemplateValue.Thing("G课代表小程序"),
+                ["time19"] = WeChatTemplateValue.Time(nowCn.AddMinutes(10)),
+                ["time20"] = WeChatTemplateValue.Time(nowCn.AddMinutes(70)),
+                ["thing4"] = WeChatTemplateValue.Thing("收到此消息即代表订阅正常")
+            }
+        };
+
+        var res = await _weChat.SendSubscribeMessageDetailedAsync(
+            user.OpenId,
+            templateCode,
+            payload,
+            page: "pages/home/home");
+
+        if (res.Success)
+        {
+            return new WeChatTestPushResultDto
+            {
+                Success = true,
+                HasOpenId = true,
+                ErrorCode = 0,
+                Message = "测试通知已发送，请查看微信「服务通知」"
+            };
+        }
+
+        var friendly = res.ErrorCode switch
+        {
+            43101 => "微信拒绝推送：当前未授权该模板，或一次性授权次数已用完，请重新点击保存订阅并勾选「总是保持以上选择」",
+            40037 => "模板 ID 无效，请核对微信后台订阅模板 ID 是否一致",
+            47003 => "模板字段参数校验失败，请核对微信后台模板字段名",
+            40003 => "OpenId 无效或与当前小程序 AppId 不匹配",
+            _ => $"发送失败（errcode={res.ErrorCode}）：{res.ErrorMessage}"
+        };
+
+        return new WeChatTestPushResultDto
+        {
+            Success = false,
+            HasOpenId = true,
+            ErrorCode = res.ErrorCode,
+            Message = friendly
+        };
+    }
+
+    private async Task TryBindCurrentUserOpenIdAsync(string wxCode)
+    {
+        if (!_weChat.IsConfigured || string.IsNullOrWhiteSpace(wxCode))
+        {
+            return;
+        }
+
+        try
+        {
+            var session = await _weChat.Code2SessionAsync(wxCode.Trim());
+            if (string.IsNullOrWhiteSpace(session.OpenId))
+            {
+                return;
+            }
+
+            var user = await _sysUserRepo.AsQueryable()
+                .Where(x => x.Id == CurrentUser.UserId && x.IsDeleted == false)
+                .FirstAsync();
+            if (user is null || user.OpenId == session.OpenId)
+            {
+                return;
+            }
+
+            await _sysUserRepo.Updateable()
+                .SetColumns(x => new SysUser { OpenId = null, UnionId = null, UpdatedTime = DateTime.UtcNow, UpdatedUserId = user.Id })
+                .Where(x => x.TenantId == user.TenantId &&
+                            x.OpenId == session.OpenId &&
+                            x.Id != user.Id &&
+                            x.IsDeleted == false)
+                .ExecuteCommandAsync();
+
+            user.OpenId = session.OpenId;
+            if (!string.IsNullOrWhiteSpace(session.UnionId))
+            {
+                user.UnionId = session.UnionId;
+            }
+            CurrentUser.FillUpdate(user, user.Id);
+            await _sysUserRepo.Updateable(user)
+                .UpdateColumns(x => new { x.OpenId, x.UnionId, x.UpdatedTime, x.UpdatedUserId })
+                .ExecuteCommandAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "补绑当前用户微信 OpenId 失败 userId={UserId}", CurrentUser.UserId);
+        }
     }
 }

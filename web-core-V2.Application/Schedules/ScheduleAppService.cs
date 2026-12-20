@@ -1167,7 +1167,8 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
                 RealName = s.RealName,
                 Status = ss.Status,
                 AttendanceStatus = SqlFunc.IsNull(a.Status, 0),
-                SignInTime = a.SignInTime
+                SignInTime = a.SignInTime,
+                SignInType = SqlFunc.IsNull(a.SignInType, 0)
             })
             .ToListAsync();
 

@@ -125,7 +125,19 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
 
         try
         {
-            if (subscription is not null && !string.IsNullOrWhiteSpace(user?.OpenId) && schedule is not null)
+            if (subscription is null)
+            {
+                JobConsole.Write("ScheduleReminderJob", $"[跳过微信] taskId={task.Id} userId={task.UserId} template={subCode} 原因=未开启订阅");
+            }
+            else if (string.IsNullOrWhiteSpace(user?.OpenId))
+            {
+                JobConsole.Write("ScheduleReminderJob", $"[跳过微信] taskId={task.Id} userId={task.UserId} template={subCode} 原因=未绑定OpenId");
+            }
+            else if (schedule is null)
+            {
+                JobConsole.Write("ScheduleReminderJob", $"[跳过微信] taskId={task.Id} userId={task.UserId} 原因=课次不存在");
+            }
+            else
             {
                 var startCn = schedule.StartTime.AddHours(8);
                 var endCn = schedule.EndTime.AddHours(8);
@@ -142,11 +154,15 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
                     ["thing4"] = WeChatTemplateValue.Thing(remark)
                 };
 
-                await weChat.SendSubscribeMessageAsync(
+                var sendRes = await weChat.SendSubscribeMessageDetailedAsync(
                     user.OpenId,
                     task.TemplateCode,
                     payload,
                     page: $"pages/lesson-detail/lesson-detail?id={schedule.Id}");
+                if (!sendRes.Success)
+                {
+                    JobConsole.Write("ScheduleReminderJob", $"[微信失败] taskId={task.Id} userId={task.UserId} errcode={sendRes.ErrorCode} msg={sendRes.ErrorMessage}");
+                }
             }
 
             task.Status = (int)NotificationStatus.Sent;

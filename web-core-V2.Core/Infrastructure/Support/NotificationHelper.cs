@@ -273,15 +273,22 @@ public sealed class MessageWriter : IMessageWriter
 
             if (enabledUserIds.Count == 0)
             {
+                _logger.LogInformation("[微信推送-跳过] template={Template} 原因=目标用户未开启订阅 userIds={UserIds}",
+                    templateCode, string.Join(",", ids));
                 return;
             }
 
             var users = await _sysUsers.AsQueryable()
-                .Where(x => enabledUserIds.Contains(x.Id) &&
-                            x.IsDeleted == false &&
-                            !string.IsNullOrEmpty(x.OpenId))
+                .Where(x => enabledUserIds.Contains(x.Id) && x.IsDeleted == false)
                 .Select(x => new { x.Id, x.OpenId })
                 .ToListAsync();
+
+            var unboundUserIds = users.Where(u => string.IsNullOrWhiteSpace(u.OpenId)).Select(u => u.Id).ToList();
+            if (unboundUserIds.Count > 0)
+            {
+                _logger.LogInformation("[微信推送-跳过] template={Template} 原因=用户已订阅但未绑定OpenId userIds={UserIds}",
+                    templateCode, string.Join(",", unboundUserIds));
+            }
 
             foreach (var u in users)
             {

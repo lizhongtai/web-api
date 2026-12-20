@@ -201,6 +201,13 @@ public sealed class ScheduleStudentDto
 
     public DateTime? SignInTime { get; set; }
 
+    public int SignInType { get; set; }
+
+    /// <summary>签到来源标识（老师签到 / 学生扫码 / 家长扫码）</summary>
+    public string SignInTypeName => AttendanceStatus is (int)Core.Domain.Enums.AttendanceStatus.Present or (int)Core.Domain.Enums.AttendanceStatus.Late
+        ? EnumDisplay.SignInTypeText(SignInType)
+        : string.Empty;
+
     /// <summary>该学生在本课程的剩余课时</summary>
     public decimal RemainingHours { get; set; }
 

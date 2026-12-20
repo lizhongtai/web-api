@@ -30,6 +30,9 @@ public sealed class AccountLoginInput
 
     /// <summary>多租户场景可选指定租户 ID</summary>
     public long? TenantId { get; set; }
+
+    /// <summary>可选微信小程序 wx.login() code，用于在账号密码登录时静默绑定 OpenId 以便接收服务通知</summary>
+    public string? WxCode { get; set; }
 }
 
 public sealed class RefreshTokenInput

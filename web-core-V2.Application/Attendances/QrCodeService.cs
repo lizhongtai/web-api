@@ -69,6 +69,15 @@ public sealed class QrCodeService : IScoped
             throw BusinessException.Forbidden("只能为自己名下的课程生成二维码");
         }
 
+        // 业务规则：未开始上课（非进行中状态）不允许生成签到二维码
+        if (schedule.Status != (int)ScheduleStatus.InProgress)
+        {
+            throw BusinessException.StatusInvalid(
+                schedule.Status == (int)ScheduleStatus.Scheduled
+                    ? "尚未开始上课，请先点击「开始上课」后再生成签到二维码"
+                    : "当前课次未在进行中，无法生成签到二维码");
+        }
+
         var now = DateTime.UtcNow;
         var expireSeconds = input.ExpireSeconds is < 30 or > 300 ? 60 : input.ExpireSeconds;
 
@@ -95,19 +104,16 @@ public sealed class QrCodeService : IScoped
         return ToDto(entity);
     }
 
-    /// <summary>扫码解析：返回课程信息，不直接签到（doc 7.6）</summary>
-    public async Task<QrCodeResolveDto> ResolveAsync(string token)
+    /// <summary>扫码解析：返回课程信息，支持学生本人扫码与家长扫码代签（doc 7.6）</summary>
+    public async Task<QrCodeResolveDto> ResolveAsync(string token, long? preferredStudentId = null)
     {
-        EnsureNotParent();
-
         var qrCode = await GetValidAsync(token);
 
         var schedule = await _scheduleRepo.AsQueryable()
             .Where(x => x.Id == qrCode.ScheduleId && x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
             .FirstAsync() ?? throw BusinessException.NotFound("课程不存在");
 
-        var studentId = await _dataScope.RequireStudentIdAsync();
-
+        var isParent = CurrentUser.IsInRole(AppConstants.Role.Parent) && !CurrentUser.IsAdminOrTeacher;
         var dto = new QrCodeResolveDto
         {
             QrCodeId = qrCode.Id,
@@ -115,11 +121,7 @@ public sealed class QrCodeService : IScoped
             StartTime = schedule.StartTime,
             EndTime = schedule.EndTime,
             Location = schedule.Location,
-            StudentId = studentId,
-            StudentName = await _studentRepo.AsQueryable()
-                .Where(x => x.Id == studentId)
-                .Select(x => x.RealName)
-                .FirstAsync() ?? string.Empty,
+            IsParentScan = isParent,
             UsedCount = qrCode.UsedCount
         };
 
@@ -133,31 +135,72 @@ public sealed class QrCodeService : IScoped
             .Select(x => x.RealName)
             .FirstAsync() ?? string.Empty;
 
-        // 规则 4：当前学生必须属于该 Schedule
-        var belongs = await _scheduleStudentRepo.AsQueryable()
-            .AnyAsync(x => x.ScheduleId == schedule.Id && x.StudentId == studentId &&
-                           x.TenantId == CurrentUser.TenantId && x.IsDeleted == false);
-
-        if (!belongs)
+        long targetStudentId;
+        if (isParent)
         {
-            dto.CanSign = false;
-            dto.Message = "你不在本节课的学生名单中";
-            return dto;
+            var candidates = await GetParentScheduleCandidatesAsync(schedule.Id);
+            dto.CandidateStudents = candidates;
+            if (candidates.Count == 0)
+            {
+                dto.CanSign = false;
+                dto.Message = "您的孩子不在本节课的学生名单中";
+                return dto;
+            }
+
+            var picked = (preferredStudentId.HasValue
+                ? candidates.FirstOrDefault(x => x.StudentId == preferredStudentId.Value)
+                : null)
+                ?? candidates.FirstOrDefault(x => !x.AlreadySigned)
+                ?? candidates[0];
+
+            targetStudentId = picked.StudentId;
+            dto.StudentId = picked.StudentId;
+            dto.StudentName = picked.StudentName;
+
+            if (picked.AlreadySigned)
+            {
+                dto.CanSign = false;
+                dto.Message = $"{picked.StudentName} 已完成签到，请勿重复扫码";
+                return dto;
+            }
+        }
+        else
+        {
+            targetStudentId = await _dataScope.RequireStudentIdAsync();
+            dto.StudentId = targetStudentId;
+            dto.StudentName = await _studentRepo.AsQueryable()
+                .Where(x => x.Id == targetStudentId)
+                .Select(x => x.RealName)
+                .FirstAsync() ?? string.Empty;
+
+            // 规则 4：当前学生必须属于该 Schedule
+            var belongs = await _scheduleStudentRepo.AsQueryable()
+                .AnyAsync(x => x.ScheduleId == schedule.Id && x.StudentId == targetStudentId &&
+                               x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
+                               x.Status != (int)ScheduleStudentStatus.Removed);
+
+            if (!belongs)
+            {
+                dto.CanSign = false;
+                dto.Message = "你不在本节课的学生名单中";
+                return dto;
+            }
+
+            // 规则 6：重复签到
+            var signed = await _attendanceRepo.AsQueryable()
+                .AnyAsync(x => x.ScheduleId == schedule.Id && x.StudentId == targetStudentId &&
+                               x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
+                               x.Status != (int)AttendanceStatus.NotSigned);
+
+            if (signed)
+            {
+                dto.CanSign = false;
+                dto.Message = "你已完成签到，请勿重复扫码";
+                return dto;
+            }
         }
 
-        // 规则 6：重复签到
-        var signed = await _attendanceRepo.AsQueryable()
-            .AnyAsync(x => x.ScheduleId == schedule.Id && x.StudentId == studentId &&
-                           x.TenantId == CurrentUser.TenantId && x.IsDeleted == false);
-
-        if (signed)
-        {
-            dto.CanSign = false;
-            dto.Message = "你已完成签到，请勿重复扫码";
-            return dto;
-        }
-
-        // 「开始上课」闸门：老师未开始上课时学生不能签（doc 30.4）
+        // 「开始上课」闸门：老师未开始上课时不能签（doc 30.4）
         if (schedule.Status != (int)ScheduleStatus.InProgress)
         {
             dto.CanSign = false;
@@ -168,51 +211,101 @@ public sealed class QrCodeService : IScoped
         }
 
         dto.CanSign = true;
-        dto.Message = "确认签到";
+        dto.Message = isParent ? $"确认为「{dto.StudentName}」扫码签到" : "确认签到";
         return dto;
     }
 
-    /// <summary>扫码签到：复用签到服务的幂等逻辑（doc 7.6）</summary>
-    public async Task<AttendanceDto> SignAsync(string token)
+    /// <summary>扫码签到：支持学生本人扫码（SignInType=QrCode）与家长扫码代签（SignInType=ParentQrCode）</summary>
+    public async Task<AttendanceDto> SignAsync(string token, long? preferredStudentId = null)
     {
-        EnsureNotParent();
-
         var qrCode = await GetValidAsync(token);
-        var studentId = await _dataScope.RequireStudentIdAsync();
+        var isParent = CurrentUser.IsInRole(AppConstants.Role.Parent) && !CurrentUser.IsAdminOrTeacher;
 
-        var belongs = await _scheduleStudentRepo.AsQueryable()
-            .AnyAsync(x => x.ScheduleId == qrCode.ScheduleId && x.StudentId == studentId &&
-                           x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
-                           x.Status != (int)ScheduleStudentStatus.Removed);
-        if (!belongs)
+        long studentId;
+        int signInType;
+        if (isParent)
         {
-            throw BusinessException.Forbidden("你不在本节课的学生名单中");
+            var candidates = await GetParentScheduleCandidatesAsync(qrCode.ScheduleId);
+            if (candidates.Count == 0)
+            {
+                throw BusinessException.Forbidden("您的孩子不在本节课的学生名单中");
+            }
+
+            var picked = (preferredStudentId.HasValue
+                ? candidates.FirstOrDefault(x => x.StudentId == preferredStudentId.Value)
+                : null)
+                ?? candidates.FirstOrDefault(x => !x.AlreadySigned)
+                ?? candidates[0];
+
+            studentId = picked.StudentId;
+            signInType = (int)SignInType.ParentQrCode;
+        }
+        else
+        {
+            studentId = await _dataScope.RequireStudentIdAsync();
+            var belongs = await _scheduleStudentRepo.AsQueryable()
+                .AnyAsync(x => x.ScheduleId == qrCode.ScheduleId && x.StudentId == studentId &&
+                               x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
+                               x.Status != (int)ScheduleStudentStatus.Removed);
+            if (!belongs)
+            {
+                throw BusinessException.Forbidden("你不在本节课的学生名单中");
+            }
+            signInType = (int)SignInType.QrCode;
         }
 
         var exists = await _attendanceRepo.AsQueryable()
             .AnyAsync(x => x.ScheduleId == qrCode.ScheduleId && x.StudentId == studentId &&
-                           x.TenantId == CurrentUser.TenantId && x.IsDeleted == false);
-
-        if (exists)
-        {
-            // 幂等：直接返回已有记录
-            return await _attendanceService.SignInAsync(new SignInInput
-            {
-                ScheduleId = qrCode.ScheduleId,
-                StudentId = studentId,
-                SignInType = (int)SignInType.QrCode
-            });
-        }
+                           x.TenantId == CurrentUser.TenantId && x.IsDeleted == false &&
+                           x.Status != (int)AttendanceStatus.NotSigned);
 
         var dto = await _attendanceService.SignInAsync(new SignInInput
         {
             ScheduleId = qrCode.ScheduleId,
             StudentId = studentId,
-            SignInType = (int)SignInType.QrCode
+            SignInType = signInType
         });
 
-        await IncreaseUsedCountAsync(qrCode);
+        if (!exists)
+        {
+            await IncreaseUsedCountAsync(qrCode);
+        }
+
         return dto;
+    }
+
+    private async Task<List<QrCodeCandidateStudentDto>> GetParentScheduleCandidatesAsync(long scheduleId)
+    {
+        var childIds = await _dataScope.GetMyChildIdsAsync();
+        if (childIds.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await _scheduleStudentRepo.AsQueryable()
+            .InnerJoin<Student>((ss, s) => ss.StudentId == s.Id && s.IsDeleted == false)
+            .LeftJoin<Attendance>((ss, s, a) => a.ScheduleId == ss.ScheduleId && a.StudentId == ss.StudentId && a.IsDeleted == false)
+            .Where((ss, s, a) =>
+                ss.ScheduleId == scheduleId &&
+                ss.TenantId == CurrentUser.TenantId &&
+                ss.IsDeleted == false &&
+                ss.Status != (int)ScheduleStudentStatus.Removed &&
+                childIds.Contains(ss.StudentId))
+            .OrderBy((ss, s, a) => s.RealName)
+            .Select((ss, s, a) => new
+            {
+                StudentId = s.Id,
+                StudentName = s.RealName,
+                AttStatus = SqlFunc.IsNull(a.Status, 0)
+            })
+            .ToListAsync();
+
+        return rows.Select(r => new QrCodeCandidateStudentDto
+        {
+            StudentId = r.StudentId,
+            StudentName = r.StudentName ?? string.Empty,
+            AlreadySigned = r.AttStatus != (int)AttendanceStatus.NotSigned
+        }).ToList();
     }
 
     /// <summary>停用二维码（doc 7.5）</summary>
@@ -290,18 +383,6 @@ public sealed class QrCodeService : IScoped
 
         var index = qrText.IndexOf(QrCodeConstants.QrCodeScheme, StringComparison.OrdinalIgnoreCase);
         return index >= 0 ? qrText[(index + QrCodeConstants.QrCodeScheme.Length)..].Trim() : qrText.Trim();
-    }
-
-    /// <summary>
-    /// 家长账号不得扫码解析 / 扫码签到：家长在小程序里是只读旁观角色，
-    /// 签到主体只有学生本人或老师代签（doc 25）。
-    /// </summary>
-    private void EnsureNotParent()
-    {
-        if (CurrentUser.IsInRole(AppConstants.Role.Parent))
-        {
-            throw BusinessException.Forbidden("家长账号不能扫码签到，请由学生本人扫码");
-        }
     }
 
     /// <summary>规则 1/2/3：Token 未过期 + 状态有效 + Schedule 归属当前租户</summary>

@@ -237,6 +237,39 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             await _sysUserRepo.Updateable(candidate).UpdateColumns(x => new { x.PasswordHash }).ExecuteCommandAsync();
         }
 
+        // 小程序账号密码登录时附带 wx.login() code，自动绑定 OpenId 以便接收「服务通知」订阅消息
+        if (!string.IsNullOrWhiteSpace(input.WxCode) && _weChat.IsConfigured)
+        {
+            try
+            {
+                var session = await _weChat.Code2SessionAsync(input.WxCode.Trim());
+                if (!string.IsNullOrWhiteSpace(session.OpenId) && candidate.OpenId != session.OpenId)
+                {
+                    await _sysUserRepo.Updateable()
+                        .SetColumns(x => new SysUser { OpenId = null, UnionId = null, UpdatedTime = DateTime.UtcNow, UpdatedUserId = candidate.Id })
+                        .Where(x => x.TenantId == candidate.TenantId &&
+                                    x.OpenId == session.OpenId &&
+                                    x.Id != candidate.Id &&
+                                    x.IsDeleted == false)
+                        .ExecuteCommandAsync();
+
+                    candidate.OpenId = session.OpenId;
+                    if (!string.IsNullOrWhiteSpace(session.UnionId))
+                    {
+                        candidate.UnionId = session.UnionId;
+                    }
+                    CurrentUser.FillUpdate(candidate, candidate.Id);
+                    await _sysUserRepo.Updateable(candidate)
+                        .UpdateColumns(x => new { x.OpenId, x.UnionId, x.UpdatedTime, x.UpdatedUserId })
+                        .ExecuteCommandAsync();
+                }
+            }
+            catch
+            {
+                // 静默补绑 OpenId 失败不阻断账号密码登录
+            }
+        }
+
         return await BuildLoginResultAsync(candidate, false);
     }
 

@@ -128,9 +128,17 @@ public enum AttendanceStatus
 /// </summary>
 public enum SignInType
 {
+    /// <summary>老师/管理员手动签到</summary>
     Manual = 1,
+
+    /// <summary>学生扫码签到</summary>
     QrCode = 2,
-    Self = 3
+
+    /// <summary>学生自助签到</summary>
+    Self = 3,
+
+    /// <summary>家长扫码签到</summary>
+    ParentQrCode = 4
 }
 
 /// <summary>

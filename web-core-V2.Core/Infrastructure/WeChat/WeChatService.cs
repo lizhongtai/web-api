@@ -19,6 +19,12 @@ public sealed class WeChatSession
     public string? SessionKey { get; set; }
 }
 
+public sealed record WeChatSubscribeSendResult(
+    bool Success,
+    int ErrorCode,
+    string? ErrorMessage,
+    string? TemplateId);
+
 public interface IWeChatService
 {
     bool IsConfigured { get; }
@@ -34,6 +40,14 @@ public interface IWeChatService
 
     /// <summary>发送订阅消息（必须以订阅授权为前提）</summary>
     Task<bool> SendSubscribeMessageAsync(
+        string openId,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>发送订阅消息并返回微信原始错误码与结果明细（供自检与排障）</summary>
+    Task<WeChatSubscribeSendResult> SendSubscribeMessageDetailedAsync(
         string openId,
         string templateCode,
         IDictionary<string, object> data,
@@ -231,7 +245,7 @@ public sealed class WeChatService : IWeChatService
         [AppConstants.TemplateCode.ScheduleOvertime] = "tX97UDM70Wq5_WwgJJ7364s24yinYmGviCUkgthzu6w",
         [AppConstants.TemplateCode.HomeworkAssigned] = "73I4OZl3tv1E1dbf8kZcd1a6vgjhubxt8eAIbnG9KQs",
         [AppConstants.TemplateCode.HomeworkReviewed] = "oe6iAU1PUIXqHOz7bdLWdQdQStZCVm07cvGXSjsFj_A",
-        [AppConstants.TemplateCode.AttendanceResult] = "J-l5pLlEBHUcOfnJMuoGZpSnT2k1OZ_IlRUauPq7Qk0"
+        [AppConstants.TemplateCode.AttendanceResult] = "J-l5pLIEBHUcOfnJMuoGZpSnT2k1OZ_IlRUauPq7Qk0"
     };
 
     public string? ResolveTemplateId(string templateCode)
@@ -267,59 +281,95 @@ public sealed class WeChatService : IWeChatService
         string? page = null,
         CancellationToken cancellationToken = default)
     {
+        var result = await SendSubscribeMessageDetailedAsync(openId, templateCode, data, page, cancellationToken);
+        return result.Success;
+    }
+
+    public async Task<WeChatSubscribeSendResult> SendSubscribeMessageDetailedAsync(
+        string openId,
+        string templateCode,
+        IDictionary<string, object> data,
+        string? page = null,
+        CancellationToken cancellationToken = default)
+    {
         var realTemplateId = ResolveTemplateId(templateCode);
         if (string.IsNullOrWhiteSpace(realTemplateId))
         {
             _logger.LogWarning("[微信推送-跳过] 未找到模板映射 templateCode={TemplateCode}", templateCode);
-            return false;
+            return new WeChatSubscribeSendResult(false, -1, $"未找到模板映射：{templateCode}", null);
         }
 
-        if (!IsConfigured || string.IsNullOrWhiteSpace(openId))
+        if (!IsConfigured)
         {
-            _logger.LogInformation("[微信推送-跳过/模拟] openId={OpenId} template={Template} ({RealId})", openId, templateCode, realTemplateId);
-            return !IsConfigured;
+            _logger.LogInformation("[微信推送-跳过/模拟] 未启用 WeChat 配置 template={Template} ({RealId})", templateCode, realTemplateId);
+            return new WeChatSubscribeSendResult(true, 0, "开发环境未启用微信配置（已模拟）", realTemplateId);
         }
 
-        var accessToken = await GetAccessTokenAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(accessToken))
+        if (string.IsNullOrWhiteSpace(openId))
         {
-            return false;
+            _logger.LogInformation("[微信推送-跳过] 用户未绑定 OpenId template={Template} ({RealId})", templateCode, realTemplateId);
+            return new WeChatSubscribeSendResult(false, -2, "当前用户未绑定微信 OpenId", realTemplateId);
         }
 
+        var tokenCacheKey = $"wechat:access_token:{_options.AppId}";
         var client = _httpClientFactory.CreateClient(nameof(WeChatService));
-        var payload = new
-        {
-            touser = openId,
-            template_id = realTemplateId,
-            page,
-            miniprogram_state = string.IsNullOrWhiteSpace(_options.MiniProgramState) ? "formal" : _options.MiniProgramState,
-            lang = "zh_CN",
-            data
-        };
 
-        using var subBody = new StringContent(
-            JsonSerializer.Serialize(payload),
-            Encoding.UTF8,
-            "application/json");
-        using var response = await client.PostAsync(
-            string.Format(SubscribeSendUrl, Uri.EscapeDataString(accessToken)),
-            subBody,
-            cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            _logger.LogWarning("微信订阅消息 HTTP 失败 status={Status}", response.StatusCode);
-            return false;
+            var accessToken = await GetAccessTokenAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(accessToken))
+            {
+                return new WeChatSubscribeSendResult(false, -3, "获取微信 access_token 失败", realTemplateId);
+            }
+
+            var payload = new
+            {
+                touser = openId,
+                template_id = realTemplateId,
+                page,
+                miniprogram_state = string.IsNullOrWhiteSpace(_options.MiniProgramState) ? "formal" : _options.MiniProgramState,
+                lang = "zh_CN",
+                data
+            };
+
+            using var subBody = new StringContent(
+                JsonSerializer.Serialize(payload),
+                Encoding.UTF8,
+                "application/json");
+            using var response = await client.PostAsync(
+                string.Format(SubscribeSendUrl, Uri.EscapeDataString(accessToken)),
+                subBody,
+                cancellationToken);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var errBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                _logger.LogWarning("微信订阅消息 HTTP 失败 template={Template} realId={RealId} status={Status} body={Body}",
+                    templateCode, realTemplateId, response.StatusCode, errBody);
+                return new WeChatSubscribeSendResult(false, (int)response.StatusCode, $"微信接口 HTTP {(int)response.StatusCode}", realTemplateId);
+            }
+
+            var result = await response.Content.ReadFromJsonAsync<WeChatApiResponse>(cancellationToken: cancellationToken);
+            if (result is null || result.ErrorCode == 0)
+            {
+                _logger.LogInformation("微信订阅消息发送成功 template={Template} realId={RealId}", templateCode, realTemplateId);
+                return new WeChatSubscribeSendResult(true, 0, "OK", realTemplateId);
+            }
+
+            // access_token 失效或过期（40001 / 42001）：清空缓存并刷新重试一次
+            if ((result.ErrorCode == 40001 || result.ErrorCode == 42001) && attempt == 0)
+            {
+                _logger.LogWarning("微信 access_token 失效，清缓存重试 errcode={ErrCode} errmsg={ErrMsg}", result.ErrorCode, result.ErrorMsg);
+                await _redis.RemoveAsync(tokenCacheKey);
+                continue;
+            }
+
+            _logger.LogWarning("微信订阅消息业务失败 template={Template} realId={RealId} errcode={ErrCode} errmsg={ErrMsg}",
+                templateCode, realTemplateId, result.ErrorCode, result.ErrorMsg);
+            return new WeChatSubscribeSendResult(false, result.ErrorCode, result.ErrorMsg, realTemplateId);
         }
 
-        var result = await response.Content.ReadFromJsonAsync<WeChatApiResponse>(cancellationToken: cancellationToken);
-        if (result is null || result.ErrorCode == 0)
-        {
-            return true;
-        }
-
-        _logger.LogWarning("微信订阅消息业务失败 errcode={ErrCode} errmsg={ErrMsg}", result.ErrorCode, result.ErrorMsg);
-        return false;
+        return new WeChatSubscribeSendResult(false, -4, "微信订阅消息重试后仍失败", realTemplateId);
     }
 
     private async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)

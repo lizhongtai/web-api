@@ -64,13 +64,14 @@ public static class EnumDisplay
         _ => "消息"
     };
 
-    /// <summary>签到方式</summary>
+    /// <summary>签到方式（区分老师手动签 / 学生扫码 / 家长扫码）</summary>
     public static string SignInTypeText(int value) => (SignInType)value switch
     {
-        SignInType.Manual => "老师代签",
-        SignInType.QrCode => "扫码签到",
-        SignInType.Self => "自主签到",
-        _ => "未知"
+        SignInType.Manual => "老师签到",
+        SignInType.QrCode => "学生扫码",
+        SignInType.Self => "学生自助",
+        SignInType.ParentQrCode => "家长扫码",
+        _ => string.Empty
     };
 
     /// <summary>父母确认业务类型</summary>
