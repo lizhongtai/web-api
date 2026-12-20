@@ -66,17 +66,6 @@ public sealed class SubscriptionInput
     public string? WxCode { get; set; }
 }
 
-public sealed class WeChatTestPushResultDto
-{
-    public bool Success { get; set; }
-
-    public bool HasOpenId { get; set; }
-
-    public int ErrorCode { get; set; }
-
-    public string Message { get; set; } = string.Empty;
-}
-
 public sealed class SubscriptionDto
 {
     public string TemplateCode { get; set; } = string.Empty;
