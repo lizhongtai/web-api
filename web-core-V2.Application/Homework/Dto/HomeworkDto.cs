@@ -109,6 +109,57 @@ public class HomeworkListDto
 
     public DateTime CreatedTime { get; set; }
 
+    public long? ScheduleId { get; set; }
+
+    /// <summary>关联课次上课开始时间</summary>
+    public DateTime? ScheduleStartTime { get; set; }
+
+    /// <summary>关联课次上课结束时间</summary>
+    public DateTime? ScheduleEndTime { get; set; }
+
+    /// <summary>关联课次上课老师姓名</summary>
+    public string? ScheduleTeacherName { get; set; }
+
+    public bool ScoreEnabled { get; set; }
+
+    public decimal? MaxScore { get; set; }
+
+    /// <summary>正文纯文本摘要（清洗 HTML 标签后截断至 60 字）</summary>
+    public string? ContentPreview { get; set; }
+
+    /// <summary>老师布置的示范资料附件数量</summary>
+    public int FileCount { get; set; }
+
+    /// <summary>布置老师姓名</summary>
+    public string? TeacherName { get; set; }
+
+    /// <summary>迟交人数（老师/管理员视角）</summary>
+    public int LateCount { get; set; }
+
+    /// <summary>最多前 3 位未交学员姓名（老师/管理员视角）</summary>
+    public List<string> UnSubmittedNames { get; set; } = [];
+
+    /// <summary>当前学生提交时间</summary>
+    public DateTime? MySubmitTime { get; set; }
+
+    /// <summary>当前学生是否迟交</summary>
+    public bool MyIsLate { get; set; }
+
+    /// <summary>当前学生得分/星级</summary>
+    public decimal? MyScore { get; set; }
+
+    /// <summary>当前学生是否获得小红花</summary>
+    public bool MyHasFlower { get; set; }
+
+    /// <summary>当前学生收到的老师评语纯文本摘要（清洗 HTML 后截断至 60 字）</summary>
+    public string? MyComment { get; set; }
+
+    /// <summary>当前学生作业批阅时间</summary>
+    public DateTime? MyReviewedTime { get; set; }
+
+    /// <summary>当前学生作业批阅老师姓名</summary>
+    public string? MyTeacherName { get; set; }
+
     /// <summary>当前学生视角的完成状态</summary>
     public int? MyStatus { get; set; }
 
@@ -119,12 +170,6 @@ public class HomeworkListDto
 public sealed class HomeworkDetailDto : HomeworkListDto
 {
     public string? Content { get; set; }
-
-    public long? ScheduleId { get; set; }
-
-    public bool ScoreEnabled { get; set; }
-
-    public decimal? MaxScore { get; set; }
 
     /// <summary>老师布置作业时上传的附件资料</summary>
     public List<SubmissionFileDto> Files { get; set; } = [];
@@ -151,6 +196,9 @@ public sealed class HomeworkStudentDto
 
     /// <summary>是否获得小红花</summary>
     public bool HasFlower { get; set; }
+
+    /// <summary>是否迟交/补交</summary>
+    public bool IsLate { get; set; }
 
     /// <summary>完成时间（= Submission.SubmitTime）</summary>
     public DateTime? CompletedTime { get; set; }

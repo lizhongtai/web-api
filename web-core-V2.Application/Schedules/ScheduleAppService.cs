@@ -876,7 +876,8 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             // 而小程序端漏了，直接导致课表重复）。
             .WhereIF(!query.Status.HasValue || (query.Status.Value != (int)ScheduleStatus.Cancelled && query.Status.Value != (int)ScheduleStatus.Rescheduled),
                 (s, c, t) => s.Status != (int)ScheduleStatus.Cancelled && s.Status != (int)ScheduleStatus.Rescheduled)
-            .OrderBy((s, c, t) => s.StartTime)
+            .OrderByIF(!query.Desc, (s, c, t) => s.StartTime, OrderByType.Asc)
+            .OrderByIF(query.Desc, (s, c, t) => s.StartTime, OrderByType.Desc)
             .Select((s, c, t) => new ScheduleListDto
             {
                 Id = s.Id,
@@ -896,6 +897,30 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
             .ToPageListAsync(query.Page, query.Take, total);
 
         await FillStudentsAsync(items);
+
+        if (items.Count > 0)
+        {
+            var scheduleIds = items.Select(x => x.Id).Distinct().ToList();
+            var hwRows = await _sqlSugarClient.Queryable<Homework>()
+                .Where(h => h.ScheduleId.HasValue && scheduleIds.Contains(h.ScheduleId.Value) &&
+                            h.TenantId == CurrentUser.TenantId && h.IsDeleted == false)
+                .OrderByDescending(h => h.CreatedTime)
+                .OrderByDescending(h => h.Id)
+                .Select(h => new { ScheduleId = h.ScheduleId!.Value, h.Id })
+                .ToListAsync();
+
+            var hwMap = hwRows
+                .GroupBy(x => x.ScheduleId)
+                .ToDictionary(g => g.Key, g => g.First().Id);
+
+            foreach (var item in items)
+            {
+                if (hwMap.TryGetValue(item.Id, out var hwId))
+                {
+                    item.HomeworkId = hwId;
+                }
+            }
+        }
 
         return new PagedResult<ScheduleListDto>
         {

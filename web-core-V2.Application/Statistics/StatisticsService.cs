@@ -105,7 +105,7 @@ public sealed class StatisticsService : IScoped
         dto.PendingHomeworkCount = await _homeworkStudentRepo.AsQueryable()
             .InnerJoin<Homework>((hs, h) => hs.HomeworkId == h.Id)
             .Where((hs, h) => hs.TenantId == CurrentUser.TenantId && h.TeacherId == teacherId &&
-                              hs.Status == (int)HomeworkStudentStatus.Submitted && hs.IsDeleted == false)
+                              hs.Status == (int)HomeworkStudentStatus.Submitted && hs.IsDeleted == false && h.IsDeleted == false)
             .CountAsync();
 
         dto.PendingLeaveCount = await _leaveRequestRepo.AsQueryable()

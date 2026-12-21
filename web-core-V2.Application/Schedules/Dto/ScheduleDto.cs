@@ -24,6 +24,9 @@ public sealed class ScheduleQueryInput : PagedRequest
     public string? TeacherIds { get; set; }
 
     public int? Status { get; set; }
+
+    /// <summary>是否按开始时间倒序（默认 false 升序，保持日历与历史调用兼容）</summary>
+    public bool Desc { get; set; } = false;
 }
 
 public sealed class CreateScheduleInput
@@ -101,6 +104,9 @@ public class ScheduleListDto
     public int StudentCount { get; set; }
 
     public int SignedCount { get; set; }
+
+    /// <summary>本课次已布置的最新作业 Id（未布置为 null）</summary>
+    public long? HomeworkId { get; set; }
 
     public List<StudentSimpleDto> Students { get; set; } = [];
 }

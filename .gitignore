@@ -18,6 +18,8 @@ web_core_V2.*.xml
 appsettings.json
 **/appsettings.Development.json
 appsettings.Development.json
+**/appsettings.Production.json
+appsettings.Production.json
 **/appsettings.Local.json
 appsettings.Local.json
 **/launchSettings.json

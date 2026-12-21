@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SqlSugar;
@@ -89,6 +91,69 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
         _storage = storage;
     }
 
+    /// <summary>清洗富文本 HTML 标签、反转义实体并折叠空白后截断为纯文本摘要</summary>
+    private static string? CleanPreviewText(string? raw, int maxLen = 60)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var text = Regex.Replace(raw, @"<[^>]+>", " ");
+        text = WebUtility.HtmlDecode(text);
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        return text.Length > maxLen ? text[..maxLen] + "…" : text;
+    }
+
+    /// <summary>批量回填作业关联课次的上课时间与上课老师姓名</summary>
+    private async Task FillScheduleInfoAsync(List<HomeworkListDto> items)
+    {
+        var scheduleIds = items
+            .Where(x => x.ScheduleId.HasValue && x.ScheduleId.Value > 0)
+            .Select(x => x.ScheduleId!.Value)
+            .Distinct()
+            .ToList();
+
+        if (scheduleIds.Count == 0)
+        {
+            return;
+        }
+
+        var rows = await _scheduleRepo.AsQueryable()
+            .LeftJoin<Teacher>((s, t) => s.TeacherId == t.Id)
+            .Where((s, t) => scheduleIds.Contains(s.Id) &&
+                             s.TenantId == CurrentUser.TenantId &&
+                             s.IsDeleted == false)
+            .Select((s, t) => new
+            {
+                s.Id,
+                s.StartTime,
+                s.EndTime,
+                TeacherName = t.RealName
+            })
+            .ToListAsync();
+
+        var map = rows.ToDictionary(x => x.Id);
+        foreach (var item in items)
+        {
+            if (item.ScheduleId.HasValue && map.TryGetValue(item.ScheduleId.Value, out var sch))
+            {
+                item.ScheduleStartTime = sch.StartTime;
+                item.ScheduleEndTime = sch.EndTime;
+                item.ScheduleTeacherName = sch.TeacherName;
+                if (string.IsNullOrWhiteSpace(item.TeacherName) && !string.IsNullOrWhiteSpace(sch.TeacherName))
+                {
+                    item.TeacherName = sch.TeacherName;
+                }
+            }
+        }
+    }
+
     [Route("/api/homeworks")]
     [HttpGet]
     public async Task<PagedResult<HomeworkListDto>> GetPagedAsync([FromQuery] HomeworkQueryInput query)
@@ -96,6 +161,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
         RefAsync<int> total = 0;
 
         var isAdmin = CurrentUser.IsAdmin;
+        var isTeacherOrAdmin = isAdmin || CurrentUser.IsInRole(AppConstants.Role.Teacher);
         long? myStudentId = null;
         var stmt = _homeworkRepo.AsQueryable()
             .InnerJoin<Course>((h, c) => h.CourseId == c.Id)
@@ -139,16 +205,21 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             }
         }
 
-        var items = await stmt
+        var rawItems = await stmt
             .OrderByDescending((h, c) => h.CreatedTime)
-            .Select((h, c) => new HomeworkListDto
+            .Select((h, c) => new
             {
-                Id = h.Id,
-                Title = h.Title,
-                CourseId = h.CourseId,
-                CourseName = c.CourseName,
-                Deadline = h.Deadline,
-                Status = h.Status,
+                h.Id,
+                h.Title,
+                h.Content,
+                h.CourseId,
+                c.CourseName,
+                h.ScheduleId,
+                h.TeacherId,
+                h.Deadline,
+                h.ScoreEnabled,
+                h.MaxScore,
+                h.Status,
                 StudentCount = SqlFunc.Subqueryable<HomeworkStudent>()
                     .Where(hs => hs.HomeworkId == h.Id && hs.IsDeleted == false)
                     .Count(),
@@ -160,15 +231,141 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                     .Where(hs => hs.HomeworkId == h.Id && hs.IsDeleted == false &&
                                  hs.Status >= (int)HomeworkStudentStatus.Reviewed)
                     .Count(),
-                CreatedTime = h.CreatedTime
+                h.CreatedTime
             })
             .ToPageListAsync(query.Page, query.Take, total);
+
+        var items = rawItems.Select(x => new HomeworkListDto
+        {
+            Id = x.Id,
+            Title = x.Title,
+            ContentPreview = CleanPreviewText(x.Content),
+            CourseId = x.CourseId,
+            CourseName = x.CourseName,
+            ScheduleId = x.ScheduleId,
+            Deadline = x.Deadline,
+            ScoreEnabled = x.ScoreEnabled,
+            MaxScore = x.MaxScore,
+            Status = x.Status,
+            StudentCount = x.StudentCount,
+            SubmittedCount = x.SubmittedCount,
+            ReviewedCount = x.ReviewedCount,
+            CreatedTime = x.CreatedTime
+        }).ToList();
+
+        if (items.Count > 0)
+        {
+            var homeworkIds = items.Select(x => x.Id).Distinct().ToList();
+
+            // 批量 1：统计每份作业的示范资料附件数
+            var fileCounts = await _homeworkFileRepo.AsQueryable()
+                .Where(hf => homeworkIds.Contains(hf.HomeworkId) &&
+                             hf.TenantId == CurrentUser.TenantId &&
+                             hf.IsDeleted == false)
+                .GroupBy(hf => hf.HomeworkId)
+                .Select(hf => new { HomeworkId = hf.HomeworkId, Cnt = SqlFunc.AggregateCount(hf.Id) })
+                .ToListAsync();
+            var fileCountMap = fileCounts.ToDictionary(x => x.HomeworkId, x => x.Cnt);
+
+            // 批量 2：查布置老师姓名
+            var teacherIds = rawItems.Select(x => x.TeacherId).Where(x => x > 0).Distinct().ToList();
+            var teacherNameMap = new Dictionary<long, string>();
+            if (teacherIds.Count > 0)
+            {
+                var teachers = await _teacherRepo.AsQueryable()
+                    .Where(t => teacherIds.Contains(t.Id) && t.TenantId == CurrentUser.TenantId)
+                    .Select(t => new { t.Id, t.RealName })
+                    .ToListAsync();
+                teacherNameMap = teachers.ToDictionary(x => x.Id, x => x.RealName);
+            }
+
+            var teacherIdByHw = rawItems.ToDictionary(x => x.Id, x => x.TeacherId);
+            foreach (var item in items)
+            {
+                if (fileCountMap.TryGetValue(item.Id, out var fc))
+                {
+                    item.FileCount = fc;
+                }
+                if (teacherIdByHw.TryGetValue(item.Id, out var tid) && teacherNameMap.TryGetValue(tid, out var tname))
+                {
+                    item.TeacherName = tname;
+                }
+            }
+
+            await FillScheduleInfoAsync(items);
+
+            // 批量 3（老师/管理员）：迟交人数 + 前 3 位未交学员姓名
+            if (isTeacherOrAdmin)
+            {
+                var rosterRows = await _homeworkStudentRepo.AsQueryable()
+                    .InnerJoin<Student>((hs, s) => hs.StudentId == s.Id)
+                    .LeftJoin<Submission>((hs, s, sub) => sub.HomeworkStudentId == hs.Id && sub.IsDeleted == false)
+                    .Where((hs, s, sub) => homeworkIds.Contains(hs.HomeworkId) &&
+                                           hs.TenantId == CurrentUser.TenantId &&
+                                           hs.IsDeleted == false)
+                    .Select((hs, s, sub) => new
+                    {
+                        hs.HomeworkId,
+                        hs.StudentId,
+                        s.RealName,
+                        hs.Status,
+                        SubId = SqlFunc.IsNull(sub.Id, 0L),
+                        SubStatus = SqlFunc.IsNull(sub.Status, 0),
+                        IsLate = SqlFunc.IsNull(sub.IsLate, false)
+                    })
+                    .ToListAsync();
+
+                var rosterByHw = rosterRows.GroupBy(x => x.HomeworkId)
+                    .ToDictionary(g => g.Key, g => g.ToList());
+
+                foreach (var item in items)
+                {
+                    if (!rosterByHw.TryGetValue(item.Id, out var rows))
+                    {
+                        continue;
+                    }
+
+                    // 去重并按权威状态（结合 HomeworkStudent.Status 与实际存在的 Submission 记录）重算汇总，
+                    // 防止任何情况下 SubmittedCount / ReviewedCount 口径漂移导致「1 人已交却没进待批改」
+                    var dedup = rows.GroupBy(r => r.StudentId)
+                        .Select(g =>
+                        {
+                            var maxHs = g.Max(r => r.Status);
+                            var hasSub = g.Any(r => r.SubId > 0);
+                            var maxSub = g.Where(r => r.SubId > 0).Select(r => r.SubStatus).DefaultIfEmpty(0).Max();
+                            var subEff = hasSub ? Math.Max(maxSub, (int)HomeworkStudentStatus.Submitted) : (int)HomeworkStudentStatus.Pending;
+                            return new
+                            {
+                                StudentId = g.Key,
+                                RealName = g.First().RealName,
+                                EffStatus = Math.Max(maxHs, subEff),
+                                IsLate = g.Any(r => r.IsLate)
+                            };
+                        })
+                        .ToList();
+
+                    item.StudentCount = dedup.Count;
+                    item.SubmittedCount = dedup.Count(r => r.EffStatus >= (int)HomeworkStudentStatus.Submitted);
+                    item.ReviewedCount = dedup.Count(r => r.EffStatus >= (int)HomeworkStudentStatus.Reviewed);
+                    item.LateCount = dedup.Count(r => r.EffStatus >= (int)HomeworkStudentStatus.Submitted && r.IsLate);
+                    item.UnSubmittedNames = dedup
+                        .Where(r => r.EffStatus < (int)HomeworkStudentStatus.Submitted && !string.IsNullOrWhiteSpace(r.RealName))
+                        .Select(r => r.RealName)
+                        .Distinct()
+                        .Take(3)
+                        .ToList();
+                }
+            }
+        }
 
         if (myStudentId.HasValue && items.Count > 0)
         {
             var homeworkIds = items.Select(x => x.Id).ToList();
             var rows = await _homeworkStudentRepo.AsQueryable()
-                .Where(x => homeworkIds.Contains(x.HomeworkId) && x.StudentId == myStudentId.Value)
+                .Where(x => homeworkIds.Contains(x.HomeworkId) &&
+                            x.StudentId == myStudentId.Value &&
+                            x.TenantId == CurrentUser.TenantId &&
+                            x.IsDeleted == false)
                 .Select(x => new { x.HomeworkId, x.Status })
                 .ToListAsync();
 
@@ -217,6 +414,12 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             .Select(x => x.CourseName)
             .FirstAsync() ?? string.Empty;
 
+        detail.TeacherName = await _teacherRepo.AsQueryable()
+            .Where(x => x.Id == homework.TeacherId && x.TenantId == CurrentUser.TenantId)
+            .Select(x => x.RealName)
+            .FirstAsync();
+        detail.ContentPreview = CleanPreviewText(homework.Content);
+
         var hwFiles = await _homeworkFileRepo.AsQueryable()
             .InnerJoin<FileResource>((hf, fr) => hf.FileId == fr.Id)
             .Where((hf, fr) => hf.HomeworkId == id && hf.IsDeleted == false && fr.IsDeleted == false)
@@ -245,8 +448,9 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                 Size = f.Size
             });
         }
+        detail.FileCount = detail.Files.Count;
 
-        detail.Students = await _homeworkStudentRepo.AsQueryable()
+        var studentRows = await _homeworkStudentRepo.AsQueryable()
             .InnerJoin<Student>((hs, s) => hs.StudentId == s.Id)
             .LeftJoin<Submission>((hs, s, sub) => sub.HomeworkStudentId == hs.Id && sub.IsDeleted == false)
             .Where((hs, s, sub) => hs.HomeworkId == id && hs.TenantId == CurrentUser.TenantId && hs.IsDeleted == false)
@@ -258,14 +462,61 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                 Deadline = hs.Deadline,
                 SubmissionId = sub.Id,
                 Score = sub.Score,
+                IsLate = SqlFunc.IsNull(sub.IsLate, false),
                 CompletedTime = sub.SubmitTime,
                 Remark = sub.Content
             })
             .ToListAsync();
 
+        // 去重：同一学生若因历史数据出现多条未删 Submission，取最新一条
+        detail.Students = studentRows
+            .GroupBy(x => x.StudentId)
+            .Select(g => g.OrderByDescending(x => x.CompletedTime ?? DateTime.MinValue)
+                          .ThenByDescending(x => x.SubmissionId ?? 0)
+                          .First())
+            .ToList();
+
+        var subIds = detail.Students
+            .Where(x => x.SubmissionId.HasValue && x.SubmissionId.Value > 0)
+            .Select(x => x.SubmissionId!.Value)
+            .Distinct()
+            .ToList();
+
+        if (subIds.Count > 0)
+        {
+            var fbRows = await _homeworkFeedbackRepo.AsQueryable()
+                .Where(f => subIds.Contains(f.SubmissionId) && f.TenantId == CurrentUser.TenantId && f.IsDeleted == false)
+                .OrderByDescending(f => f.UpdatedTime)
+                .OrderByDescending(f => f.CreatedTime)
+                .Select(f => new
+                {
+                    f.SubmissionId,
+                    f.HasFlower,
+                    f.Score
+                })
+                .ToListAsync();
+
+            var fbMap = fbRows
+                .GroupBy(x => x.SubmissionId)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            foreach (var st in detail.Students)
+            {
+                if (st.SubmissionId.HasValue && fbMap.TryGetValue(st.SubmissionId.Value, out var fb))
+                {
+                    st.HasFlower = fb.HasFlower;
+                    if (!st.Score.HasValue && fb.Score.HasValue)
+                    {
+                        st.Score = fb.Score;
+                    }
+                }
+            }
+        }
+
         detail.StudentCount = detail.Students.Count;
         detail.SubmittedCount = detail.Students.Count(x => x.Status >= (int)HomeworkStudentStatus.Submitted);
         detail.ReviewedCount = detail.Students.Count(x => x.Status >= (int)HomeworkStudentStatus.Reviewed);
+        detail.LateCount = detail.Students.Count(x => x.IsLate);
 
         // 学生/家长视角的完成状态 + 待父母确认徽标（教师端 viewerStudentId 为空，不回填）
         long? viewerStudentId = null;
@@ -768,24 +1019,152 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
 
         RefAsync<int> total = 0;
 
-        var items = await _homeworkStudentRepo.AsQueryable()
+        var rawItems = await _homeworkStudentRepo.AsQueryable()
             .InnerJoin<Homework>((hs, h) => hs.HomeworkId == h.Id)
             .InnerJoin<Course>((hs, h, c) => h.CourseId == c.Id)
-            .Where((hs, h, c) => hs.StudentId == targetStudentId && hs.TenantId == CurrentUser.TenantId && hs.IsDeleted == false)
+            .Where((hs, h, c) => hs.StudentId == targetStudentId &&
+                                 hs.TenantId == CurrentUser.TenantId &&
+                                 hs.IsDeleted == false &&
+                                 h.IsDeleted == false)
             .OrderBy((hs, h, c) => hs.Deadline)
             .OrderByDescending((hs, h, c) => h.CreatedTime)
-            .Select((hs, h, c) => new HomeworkListDto
+            .Select((hs, h, c) => new
             {
-                Id = h.Id,
-                Title = h.Title,
-                CourseId = h.CourseId,
-                CourseName = c.CourseName,
+                HomeworkStudentId = hs.Id,
+                h.Id,
+                h.Title,
+                h.Content,
+                h.CourseId,
+                c.CourseName,
+                h.ScheduleId,
+                h.TeacherId,
                 Deadline = hs.Deadline ?? h.Deadline,
-                Status = h.Status,
-                CreatedTime = h.CreatedTime,
+                h.ScoreEnabled,
+                h.MaxScore,
+                h.Status,
+                h.CreatedTime,
                 MyStatus = hs.Status
             })
             .ToPageListAsync(query.Page, query.Take, total);
+
+        var items = rawItems.Select(x => new HomeworkListDto
+        {
+            Id = x.Id,
+            Title = x.Title,
+            ContentPreview = CleanPreviewText(x.Content),
+            CourseId = x.CourseId,
+            CourseName = x.CourseName,
+            ScheduleId = x.ScheduleId,
+            Deadline = x.Deadline,
+            ScoreEnabled = x.ScoreEnabled,
+            MaxScore = x.MaxScore,
+            Status = x.Status,
+            CreatedTime = x.CreatedTime,
+            MyStatus = x.MyStatus
+        }).ToList();
+
+        if (items.Count > 0)
+        {
+            var homeworkIds = items.Select(x => x.Id).Distinct().ToList();
+            var hsIds = rawItems.Select(x => x.HomeworkStudentId).Distinct().ToList();
+
+            // 批量 1：示范资料附件数
+            var fileCounts = await _homeworkFileRepo.AsQueryable()
+                .Where(hf => homeworkIds.Contains(hf.HomeworkId) &&
+                             hf.TenantId == CurrentUser.TenantId &&
+                             hf.IsDeleted == false)
+                .GroupBy(hf => hf.HomeworkId)
+                .Select(hf => new { HomeworkId = hf.HomeworkId, Cnt = SqlFunc.AggregateCount(hf.Id) })
+                .ToListAsync();
+            var fileCountMap = fileCounts.ToDictionary(x => x.HomeworkId, x => x.Cnt);
+
+            // 批量 2：布置老师姓名
+            var teacherIds = rawItems.Select(x => x.TeacherId).Where(x => x > 0).Distinct().ToList();
+            var teacherNameMap = new Dictionary<long, string>();
+            if (teacherIds.Count > 0)
+            {
+                var teachers = await _teacherRepo.AsQueryable()
+                    .Where(t => teacherIds.Contains(t.Id) && t.TenantId == CurrentUser.TenantId)
+                    .Select(t => new { t.Id, t.RealName })
+                    .ToListAsync();
+                teacherNameMap = teachers.ToDictionary(x => x.Id, x => x.RealName);
+            }
+
+            await FillScheduleInfoAsync(items);
+
+            // 批量 3：本人提交记录（按 HomeworkStudentId 取最新一条）
+            var submissions = await _submissionRepo.AsQueryable()
+                .Where(s => hsIds.Contains(s.HomeworkStudentId) &&
+                            s.TenantId == CurrentUser.TenantId &&
+                            s.IsDeleted == false)
+                .Select(s => new { s.Id, s.HomeworkStudentId, s.SubmitTime, s.IsLate, s.Score })
+                .ToListAsync();
+            var subByHsId = submissions
+                .GroupBy(s => s.HomeworkStudentId)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(s => s.SubmitTime).ThenByDescending(s => s.Id).First());
+
+            // 批量 4：最新批阅反馈（按 SubmissionId 分组取最新一条，防 1:N 重复键 500）
+            var subIds = subByHsId.Values.Select(s => s.Id).Distinct().ToList();
+            var fbBySubId = new Dictionary<long, (decimal? Score, bool HasFlower, string? Comment, DateTime ReviewedTime, string? TeacherName)>();
+            if (subIds.Count > 0)
+            {
+                var feedbacks = await _homeworkFeedbackRepo.AsQueryable()
+                    .LeftJoin<Teacher>((f, t) => f.TeacherId == t.Id)
+                    .Where((f, t) => subIds.Contains(f.SubmissionId) &&
+                                     f.TenantId == CurrentUser.TenantId &&
+                                     f.IsDeleted == false)
+                    .Select((f, t) => new
+                    {
+                        f.Id,
+                        f.SubmissionId,
+                        f.Score,
+                        f.HasFlower,
+                        f.Comment,
+                        ReviewedTime = f.UpdatedTime ?? f.CreatedTime,
+                        TeacherName = t.RealName
+                    })
+                    .ToListAsync();
+
+                fbBySubId = feedbacks
+                    .GroupBy(f => f.SubmissionId)
+                    .ToDictionary(
+                        g => g.Key,
+                        g =>
+                        {
+                            var latest = g.OrderByDescending(f => f.ReviewedTime).ThenByDescending(f => f.Id).First();
+                            return (latest.Score, latest.HasFlower, latest.Comment, latest.ReviewedTime, (string?)latest.TeacherName);
+                        });
+            }
+
+            for (var i = 0; i < items.Count; i++)
+            {
+                var raw = rawItems[i];
+                var item = items[i];
+                if (fileCountMap.TryGetValue(item.Id, out var fc))
+                {
+                    item.FileCount = fc;
+                }
+                if (teacherNameMap.TryGetValue(raw.TeacherId, out var tname))
+                {
+                    item.TeacherName = tname;
+                }
+                if (subByHsId.TryGetValue(raw.HomeworkStudentId, out var sub))
+                {
+                    item.MySubmitTime = sub.SubmitTime;
+                    item.MyIsLate = sub.IsLate;
+                    item.MyScore = sub.Score;
+
+                    if (fbBySubId.TryGetValue(sub.Id, out var fb))
+                    {
+                        item.MyScore ??= fb.Score;
+                        item.MyHasFlower = fb.HasFlower;
+                        item.MyComment = CleanPreviewText(fb.Comment);
+                        item.MyReviewedTime = fb.ReviewedTime;
+                        item.MyTeacherName = fb.TeacherName ?? item.TeacherName;
+                    }
+                }
+            }
+        }
 
         // 待父母确认的作业完成申请：列表里直接显示「待父母确认」徽标
         var pendingIds = items.Where(x => x.MyStatus == (int)HomeworkStudentStatus.Pending).Select(x => x.Id).ToList();
