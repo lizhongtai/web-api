@@ -139,7 +139,7 @@ public class HomeworkListDto
     /// <summary>最多前 3 位未交学员姓名（老师/管理员视角）</summary>
     public List<string> UnSubmittedNames { get; set; } = [];
 
-    /// <summary>学员提交状态预览列表（老师/管理员视角，按待批→已批→未交排序，最多 6 条）</summary>
+    /// <summary>全班学员提交状态预览列表（老师/管理员视角，供卡片分阵营头像条与小弹窗使用）</summary>
     public List<HomeworkStudentPreviewDto> StudentPreviews { get; set; } = [];
 
     /// <summary>当前学生提交时间</summary>
@@ -275,4 +275,7 @@ public sealed class HomeworkStudentPreviewDto
     public int Status { get; set; }
 
     public bool IsLate { get; set; }
+
+    /// <summary>最近一次提交时间（未提交为 null）</summary>
+    public DateTime? SubmitTime { get; set; }
 }

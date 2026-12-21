@@ -313,7 +313,8 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                         hs.Status,
                         SubId = SqlFunc.IsNull(sub.Id, 0L),
                         SubStatus = SqlFunc.IsNull(sub.Status, 0),
-                        IsLate = SqlFunc.IsNull(sub.IsLate, false)
+                        IsLate = SqlFunc.IsNull(sub.IsLate, false),
+                        SubmitTime = (DateTime?)sub.SubmitTime
                     })
                     .ToListAsync();
 
@@ -342,7 +343,11 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                                 RealName = g.First().RealName,
                                 AvatarUrl = g.Select(r => r.AvatarUrl).FirstOrDefault(a => !string.IsNullOrWhiteSpace(a)),
                                 EffStatus = Math.Max(maxHs, subEff),
-                                IsLate = g.Any(r => r.IsLate)
+                                IsLate = g.Any(r => r.IsLate),
+                                SubmitTime = g.Where(r => r.SubId > 0 && r.SubmitTime.HasValue)
+                                    .Select(r => r.SubmitTime)
+                                    .OrderByDescending(t => t)
+                                    .FirstOrDefault()
                             };
                         })
                         .ToList();
@@ -358,12 +363,10 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                         .Take(3)
                         .ToList();
                     item.StudentPreviews = dedup
-                        .OrderBy(r => r.EffStatus == (int)HomeworkStudentStatus.Submitted
-                            ? 0
-                            : (r.EffStatus >= (int)HomeworkStudentStatus.Reviewed ? 1 : 2))
+                        .OrderBy(r => r.EffStatus >= (int)HomeworkStudentStatus.Submitted ? 0 : 1)
+                        .ThenByDescending(r => r.EffStatus >= (int)HomeworkStudentStatus.Submitted ? (r.SubmitTime ?? DateTime.MinValue) : DateTime.MinValue)
                         .ThenBy(r => r.RealName)
                         .ThenBy(r => r.StudentId)
-                        .Take(6)
                         .Select(r => new HomeworkStudentPreviewDto
                         {
                             StudentId = r.StudentId,
@@ -374,7 +377,8 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                                 : (r.EffStatus >= (int)HomeworkStudentStatus.Submitted
                                     ? (int)HomeworkStudentStatus.Submitted
                                     : (int)HomeworkStudentStatus.Pending),
-                            IsLate = r.IsLate
+                            IsLate = r.IsLate,
+                            SubmitTime = r.EffStatus >= (int)HomeworkStudentStatus.Submitted ? r.SubmitTime : null
                         })
                         .ToList();
                 }
