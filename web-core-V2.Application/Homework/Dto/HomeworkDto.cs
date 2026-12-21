@@ -139,6 +139,9 @@ public class HomeworkListDto
     /// <summary>最多前 3 位未交学员姓名（老师/管理员视角）</summary>
     public List<string> UnSubmittedNames { get; set; } = [];
 
+    /// <summary>学员提交状态预览列表（老师/管理员视角，按待批→已批→未交排序，最多 6 条）</summary>
+    public List<HomeworkStudentPreviewDto> StudentPreviews { get; set; } = [];
+
     /// <summary>当前学生提交时间</summary>
     public DateTime? MySubmitTime { get; set; }
 
@@ -258,4 +261,18 @@ public sealed class SubmissionFileDto
     public string? MimeType { get; set; }
 
     public long Size { get; set; }
+}
+
+public sealed class HomeworkStudentPreviewDto
+{
+    public long StudentId { get; set; }
+
+    public string RealName { get; set; } = string.Empty;
+
+    public string? AvatarUrl { get; set; }
+
+    /// <summary>状态：1=未交，2=已交待批，3=已批改</summary>
+    public int Status { get; set; }
+
+    public bool IsLate { get; set; }
 }

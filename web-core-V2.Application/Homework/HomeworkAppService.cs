@@ -300,14 +300,16 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                 var rosterRows = await _homeworkStudentRepo.AsQueryable()
                     .InnerJoin<Student>((hs, s) => hs.StudentId == s.Id)
                     .LeftJoin<Submission>((hs, s, sub) => sub.HomeworkStudentId == hs.Id && sub.IsDeleted == false)
-                    .Where((hs, s, sub) => homeworkIds.Contains(hs.HomeworkId) &&
-                                           hs.TenantId == CurrentUser.TenantId &&
-                                           hs.IsDeleted == false)
-                    .Select((hs, s, sub) => new
+                    .LeftJoin<SysUser>((hs, s, sub, u) => s.UserId == u.Id && u.IsDeleted == false)
+                    .Where((hs, s, sub, u) => homeworkIds.Contains(hs.HomeworkId) &&
+                                               hs.TenantId == CurrentUser.TenantId &&
+                                               hs.IsDeleted == false)
+                    .Select((hs, s, sub, u) => new
                     {
                         hs.HomeworkId,
                         hs.StudentId,
                         s.RealName,
+                        AvatarUrl = u.AvatarUrl,
                         hs.Status,
                         SubId = SqlFunc.IsNull(sub.Id, 0L),
                         SubStatus = SqlFunc.IsNull(sub.Status, 0),
@@ -338,6 +340,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                             {
                                 StudentId = g.Key,
                                 RealName = g.First().RealName,
+                                AvatarUrl = g.Select(r => r.AvatarUrl).FirstOrDefault(a => !string.IsNullOrWhiteSpace(a)),
                                 EffStatus = Math.Max(maxHs, subEff),
                                 IsLate = g.Any(r => r.IsLate)
                             };
@@ -353,6 +356,26 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                         .Select(r => r.RealName)
                         .Distinct()
                         .Take(3)
+                        .ToList();
+                    item.StudentPreviews = dedup
+                        .OrderBy(r => r.EffStatus == (int)HomeworkStudentStatus.Submitted
+                            ? 0
+                            : (r.EffStatus >= (int)HomeworkStudentStatus.Reviewed ? 1 : 2))
+                        .ThenBy(r => r.RealName)
+                        .ThenBy(r => r.StudentId)
+                        .Take(6)
+                        .Select(r => new HomeworkStudentPreviewDto
+                        {
+                            StudentId = r.StudentId,
+                            RealName = r.RealName ?? string.Empty,
+                            AvatarUrl = r.AvatarUrl,
+                            Status = r.EffStatus >= (int)HomeworkStudentStatus.Reviewed
+                                ? (int)HomeworkStudentStatus.Reviewed
+                                : (r.EffStatus >= (int)HomeworkStudentStatus.Submitted
+                                    ? (int)HomeworkStudentStatus.Submitted
+                                    : (int)HomeworkStudentStatus.Pending),
+                            IsLate = r.IsLate
+                        })
                         .ToList();
                 }
             }
