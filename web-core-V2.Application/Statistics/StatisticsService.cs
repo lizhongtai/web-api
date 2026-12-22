@@ -101,12 +101,42 @@ public sealed class StatisticsService : IScoped
                                   .Any())
             .CountAsync();
 
-        // 待批改：已提交但未批改
-        dto.PendingHomeworkCount = await _homeworkStudentRepo.AsQueryable()
+        // 待批改：与 HomeworkAppService.GetPagedAsync 保持一致的权限范围与权威状态判定
+        var isAdmin = CurrentUser.IsAdmin;
+        var pendingRows = await _homeworkStudentRepo.AsQueryable()
             .InnerJoin<Homework>((hs, h) => hs.HomeworkId == h.Id)
-            .Where((hs, h) => hs.TenantId == CurrentUser.TenantId && h.TeacherId == teacherId &&
-                              hs.Status == (int)HomeworkStudentStatus.Submitted && hs.IsDeleted == false && h.IsDeleted == false)
-            .CountAsync();
+            .LeftJoin<Submission>((hs, h, sub) => sub.HomeworkStudentId == hs.Id && sub.IsDeleted == false)
+            .Where((hs, h, sub) => hs.TenantId == CurrentUser.TenantId &&
+                                   hs.IsDeleted == false &&
+                                   h.IsDeleted == false &&
+                                   hs.Status < (int)HomeworkStudentStatus.Reviewed &&
+                                   (hs.Status == (int)HomeworkStudentStatus.Submitted || sub.Id > 0) &&
+                                   (isAdmin ||
+                                    h.TeacherId == teacherId ||
+                                    SqlFunc.Subqueryable<CourseTeacher>()
+                                        .Where(ct => ct.CourseId == h.CourseId && ct.TeacherId == teacherId && ct.IsDeleted == false)
+                                        .Any()))
+            .Select((hs, h, sub) => new
+            {
+                hs.HomeworkId,
+                hs.StudentId,
+                hs.Status,
+                SubId = SqlFunc.IsNull(sub.Id, 0L),
+                SubStatus = SqlFunc.IsNull(sub.Status, 0)
+            })
+            .ToListAsync();
+
+        dto.PendingHomeworkCount = pendingRows
+            .GroupBy(r => new { r.HomeworkId, r.StudentId })
+            .Count(g =>
+            {
+                var maxHs = g.Max(r => r.Status);
+                var hasSub = g.Any(r => r.SubId > 0);
+                var maxSub = g.Where(r => r.SubId > 0).Select(r => r.SubStatus).DefaultIfEmpty(0).Max();
+                var subEff = hasSub ? Math.Max(maxSub, (int)HomeworkStudentStatus.Submitted) : (int)HomeworkStudentStatus.Pending;
+                var effStatus = Math.Max(maxHs, subEff);
+                return effStatus == (int)HomeworkStudentStatus.Submitted;
+            });
 
         dto.PendingLeaveCount = await _leaveRequestRepo.AsQueryable()
             .InnerJoin<Schedule>((lr, s) => lr.ScheduleId == s.Id)
