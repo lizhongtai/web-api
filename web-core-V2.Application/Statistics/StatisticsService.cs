@@ -110,12 +110,11 @@ public sealed class StatisticsService : IScoped
                                    hs.IsDeleted == false &&
                                    h.IsDeleted == false &&
                                    hs.Status < (int)HomeworkStudentStatus.Reviewed &&
-                                   (hs.Status == (int)HomeworkStudentStatus.Submitted || sub.Id > 0) &&
-                                   (isAdmin ||
-                                    h.TeacherId == teacherId ||
-                                    SqlFunc.Subqueryable<CourseTeacher>()
-                                        .Where(ct => ct.CourseId == h.CourseId && ct.TeacherId == teacherId && ct.IsDeleted == false)
-                                        .Any()))
+                                   (hs.Status == (int)HomeworkStudentStatus.Submitted || SqlFunc.IsNull(sub.Id, 0L) > 0))
+            .WhereIF(!isAdmin, (hs, h, sub) => h.TeacherId == teacherId ||
+                                               SqlFunc.Subqueryable<CourseTeacher>()
+                                                   .Where(ct => ct.CourseId == h.CourseId && ct.TeacherId == teacherId && ct.IsDeleted == false)
+                                                   .Any())
             .Select((hs, h, sub) => new
             {
                 hs.HomeworkId,
