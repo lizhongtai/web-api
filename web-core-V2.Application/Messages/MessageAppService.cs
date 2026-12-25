@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SqlSugar;
@@ -21,14 +22,18 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
     private readonly IRepository<Message> _messageRepo;
     private readonly IRepository<MessageRead> _messageReadRepo;
     private readonly IRepository<NotificationSubscription> _notificationSubscriptionRepo;
+    private readonly IRepository<NotificationTask> _notificationTaskRepo;
     private readonly IRepository<SysUser> _sysUserRepo;
     private readonly IWeChatService _weChat;
     private readonly ILogger<MessageAppService> _logger;
+
+    private static readonly SemaphoreSlim BroadcastLock = new(1, 1);
 
     public MessageAppService(
         IRepository<Message> messageRepo,
         IRepository<MessageRead> messageReadRepo,
         IRepository<NotificationSubscription> notificationSubscriptionRepo,
+        IRepository<NotificationTask> notificationTaskRepo,
         IRepository<SysUser> sysUserRepo,
         IWeChatService weChat,
         ILogger<MessageAppService> logger)
@@ -36,6 +41,7 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
         _messageRepo = messageRepo;
         _messageReadRepo = messageReadRepo;
         _notificationSubscriptionRepo = notificationSubscriptionRepo;
+        _notificationTaskRepo = notificationTaskRepo;
         _sysUserRepo = sysUserRepo;
         _weChat = weChat;
         _logger = logger;
@@ -161,7 +167,8 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
         [AppConstants.TemplateCode.ScheduleChanged] = ("课程变更", "课程取消或调课时通知"),
         [AppConstants.TemplateCode.HomeworkAssigned] = ("作业布置", "老师布置新作业时通知"),
         [AppConstants.TemplateCode.HomeworkReviewed] = ("作业批改", "老师批改完成后通知"),
-        [AppConstants.TemplateCode.AttendanceResult] = ("签到结果", "签到、请假结果通知")
+        [AppConstants.TemplateCode.AttendanceResult] = ("签到结果", "签到、请假结果通知"),
+        [AppConstants.TemplateCode.AppUpdate] = ("功能更新通知", "小程序发布新功能或体验升级时通知")
     };
 
     /// <summary>订阅消息授权列表（doc 31.1）</summary>
@@ -198,7 +205,8 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
             AppConstants.TemplateCode.ScheduleChanged,
             AppConstants.TemplateCode.HomeworkAssigned,
             AppConstants.TemplateCode.HomeworkReviewed,
-            AppConstants.TemplateCode.AttendanceResult
+            AppConstants.TemplateCode.AttendanceResult,
+            AppConstants.TemplateCode.AppUpdate
         };
 
         var result = new List<SubscriptionDto>();
@@ -307,5 +315,236 @@ public sealed class MessageAppService : IMessageAppService, IDynamicApiControlle
         {
             _logger.LogWarning(ex, "补绑当前用户微信 OpenId 失败 userId={UserId}", CurrentUser.UserId);
         }
+    }
+
+    private void EnsureBroadcastAdmin()
+    {
+        if (!CurrentUser.IsSuperAdmin && !CurrentUser.IsInRole(AppConstants.Role.TenantAdmin))
+        {
+            throw BusinessException.Forbidden("仅管理员可操作版本更新通知推送");
+        }
+    }
+
+    private async Task<List<string>> QueryAllAppUpdateOpenIdsAsync()
+    {
+        var openIds = await _notificationSubscriptionRepo.AsQueryable()
+            .InnerJoin<SysUser>((s, u) => s.UserId == u.Id)
+            .Where((s, u) =>
+                s.TemplateCode == AppConstants.TemplateCode.AppUpdate &&
+                s.Status == (int)CommonStatus.Enabled &&
+                s.IsDeleted == false &&
+                u.IsDeleted == false &&
+                u.OpenId != null &&
+                u.OpenId != "")
+            .Select((s, u) => u.OpenId!)
+            .ToListAsync();
+
+        return openIds
+            .Select(x => x.Trim())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static AppUpdateAuditPayload? TryParseAudit(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<AppUpdateAuditPayload>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>查询全平台「功能更新通知」可触达订阅人数与最近一次推送记录</summary>
+    [Route("/api/notification/app-update/status")]
+    [HttpGet]
+    public async Task<AppUpdateBroadcastStatusDto> GetAppUpdateBroadcastStatusAsync()
+    {
+        EnsureBroadcastAdmin();
+
+        var openIds = await QueryAllAppUpdateOpenIdsAsync();
+        var latestTask = await _notificationTaskRepo.AsQueryable()
+            .Where(x => x.TemplateCode == AppConstants.TemplateCode.AppUpdate && x.IsDeleted == false)
+            .OrderByDescending(x => x.CreatedTime)
+            .FirstAsync();
+
+        var audit = TryParseAudit(latestTask?.ErrorMessage);
+
+        return new AppUpdateBroadcastStatusDto
+        {
+            SubscriberCount = openIds.Count,
+            TemplateId = _weChat.ResolveTemplateId(AppConstants.TemplateCode.AppUpdate),
+            LastReleaseKey = audit?.ReleaseKey,
+            LastContent = audit?.Content,
+            LastTip = audit?.Tip,
+            LastTargetCount = audit?.TargetCount ?? 0,
+            LastSentCount = audit?.SentCount ?? 0,
+            LastFailedCount = audit?.FailedCount ?? 0,
+            LastSentAt = latestTask?.SentAt ?? latestTask?.CreatedTime
+        };
+    }
+
+    /// <summary>向全平台（跨机构按 OpenId 去重）已订阅用户发送「功能更新通知」</summary>
+    [Route("/api/notification/app-update/broadcast")]
+    [HttpPost]
+    public async Task<AppUpdateBroadcastResultDto> BroadcastAppUpdateAsync([FromBody] AppUpdateBroadcastInput input)
+    {
+        EnsureBroadcastAdmin();
+
+        var content = (input?.Content ?? string.Empty).Trim();
+        var tip = (input?.Tip ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(tip))
+        {
+            tip = "点击进入体验最新功能";
+        }
+        var releaseKey = (input?.ReleaseKey ?? string.Empty).Trim();
+
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            if (input?.AutoTrigger == true)
+            {
+                return new AppUpdateBroadcastResultDto
+                {
+                    AlreadySent = false,
+                    SentCount = 0,
+                    Message = "未填写更新内容，已跳过推送"
+                };
+            }
+            throw BusinessException.Param("请填写更新内容");
+        }
+
+        await BroadcastLock.WaitAsync();
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(releaseKey))
+            {
+                var recentTasks = await _notificationTaskRepo.AsQueryable()
+                    .Where(x => x.TemplateCode == AppConstants.TemplateCode.AppUpdate && x.IsDeleted == false)
+                    .OrderByDescending(x => x.CreatedTime)
+                    .Take(50)
+                    .ToListAsync();
+
+                foreach (var t in recentTasks)
+                {
+                    var prev = TryParseAudit(t.ErrorMessage);
+                    if (prev != null && string.Equals(prev.ReleaseKey, releaseKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new AppUpdateBroadcastResultDto
+                        {
+                            AlreadySent = true,
+                            ReleaseKey = prev.ReleaseKey,
+                            Content = prev.Content,
+                            Tip = prev.Tip,
+                            TargetCount = prev.TargetCount,
+                            SentCount = prev.SentCount,
+                            FailedCount = prev.FailedCount,
+                            SentAt = t.SentAt ?? t.CreatedTime,
+                            Message = "该版本已推送过，已自动去重跳过"
+                        };
+                    }
+                }
+            }
+
+            var effectiveKey = string.IsNullOrWhiteSpace(releaseKey)
+                ? $"manual-{DateTime.UtcNow.AddHours(8):yyyyMMddHHmmss}"
+                : releaseKey;
+
+            var openIds = await QueryAllAppUpdateOpenIdsAsync();
+            var nowUtc = DateTime.UtcNow;
+            var cnNow = nowUtc.AddHours(8);
+
+            var data = new Dictionary<string, object>
+            {
+                ["thing1"] = WeChatTemplateValue.Thing(content, "小程序功能已升级"),
+                ["time2"] = WeChatTemplateValue.Time(cnNow),
+                ["thing3"] = WeChatTemplateValue.Thing(tip, "点击进入体验最新功能")
+            };
+
+            var sentCount = 0;
+            var failedCount = 0;
+
+            foreach (var openId in openIds)
+            {
+                try
+                {
+                    var res = await _weChat.SendSubscribeMessageDetailedAsync(
+                        openId,
+                        AppConstants.TemplateCode.AppUpdate,
+                        data,
+                        "pages/home/home");
+                    if (res.Success) sentCount++;
+                    else failedCount++;
+                }
+                catch (Exception ex)
+                {
+                    failedCount++;
+                    _logger.LogWarning(ex, "发送功能更新通知异常 openId={OpenId}", openId);
+                }
+            }
+
+            var auditPayload = new AppUpdateAuditPayload
+            {
+                ReleaseKey = effectiveKey,
+                Content = content,
+                Tip = tip,
+                TargetCount = openIds.Count,
+                SentCount = sentCount,
+                FailedCount = failedCount,
+                AutoTrigger = input?.AutoTrigger == true
+            };
+
+            var auditTask = new NotificationTask
+            {
+                TenantId = CurrentUser.TenantId,
+                UserId = CurrentUser.UserId,
+                ScheduleId = null,
+                TemplateCode = AppConstants.TemplateCode.AppUpdate,
+                SendAt = nowUtc,
+                SentAt = nowUtc,
+                Status = (int)NotificationStatus.Sent,
+                RetryCount = 0,
+                ErrorMessage = JsonSerializer.Serialize(auditPayload),
+                CreatedTime = nowUtc,
+                CreatedUserId = CurrentUser.UserId
+            };
+            await _notificationTaskRepo.Insertable(auditTask).ExecuteCommandAsync();
+
+            return new AppUpdateBroadcastResultDto
+            {
+                AlreadySent = false,
+                ReleaseKey = effectiveKey,
+                Content = content,
+                Tip = tip,
+                TargetCount = openIds.Count,
+                SentCount = sentCount,
+                FailedCount = failedCount,
+                SentAt = nowUtc,
+                Message = openIds.Count == 0
+                    ? "当前暂无已订阅「功能更新通知」的绑定用户"
+                    : $"已推送完成：成功 {sentCount} 人，未授权/失败 {failedCount} 人"
+            };
+        }
+        finally
+        {
+            BroadcastLock.Release();
+        }
+    }
+
+    private sealed class AppUpdateAuditPayload
+    {
+        public string ReleaseKey { get; set; } = string.Empty;
+        public string Content { get; set; } = string.Empty;
+        public string Tip { get; set; } = string.Empty;
+        public int TargetCount { get; set; }
+        public int SentCount { get; set; }
+        public int FailedCount { get; set; }
+        public bool AutoTrigger { get; set; }
     }
 }

@@ -78,6 +78,9 @@ public static class AppConstants
         public const string HomeworkAssigned = "HOMEWORK_ASSIGNED";
         public const string HomeworkReviewed = "HOMEWORK_REVIEWED";
         public const string AttendanceResult = "ATTENDANCE_RESULT";
+
+        /// <summary>小程序功能更新通知（跨机构全平台广播）</summary>
+        public const string AppUpdate = "APP_UPDATE";
     }
 
     /// <summary>提醒提前量（doc 31.2）</summary>

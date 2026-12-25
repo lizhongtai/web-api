@@ -18,4 +18,8 @@ public interface IMessageAppService
     Task<List<SubscriptionDto>> GetSubscriptionsAsync();
 
     Task<bool> SaveSubscriptionsApiAsync([FromBody] SubscriptionInput input);
+
+    Task<AppUpdateBroadcastStatusDto> GetAppUpdateBroadcastStatusAsync();
+
+    Task<AppUpdateBroadcastResultDto> BroadcastAppUpdateAsync([FromBody] AppUpdateBroadcastInput input);
 }

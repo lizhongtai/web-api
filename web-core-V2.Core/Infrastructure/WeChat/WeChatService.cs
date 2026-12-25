@@ -245,7 +245,8 @@ public sealed class WeChatService : IWeChatService
         [AppConstants.TemplateCode.ScheduleOvertime] = "tX97UDM70Wq5_WwgJJ7364s24yinYmGviCUkgthzu6w",
         [AppConstants.TemplateCode.HomeworkAssigned] = "73I4OZl3tv1E1dbf8kZcd1a6vgjhubxt8eAIbnG9KQs",
         [AppConstants.TemplateCode.HomeworkReviewed] = "oe6iAU1PUIXqHOz7bdLWdQdQStZCVm07cvGXSjsFj_A",
-        [AppConstants.TemplateCode.AttendanceResult] = "J-l5pLIEBHUcOfnJMuoGZpSnT2k1OZ_IlRUauPq7Qk0"
+        [AppConstants.TemplateCode.AttendanceResult] = "J-l5pLIEBHUcOfnJMuoGZpSnT2k1OZ_IlRUauPq7Qk0",
+        [AppConstants.TemplateCode.AppUpdate] = "vI8_D1aRY6TzooUsQCxjUn1D1Hyshlw17A4N3aKbOzc"
     };
 
     public string? ResolveTemplateId(string templateCode)

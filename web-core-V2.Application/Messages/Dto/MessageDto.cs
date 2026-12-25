@@ -85,3 +85,60 @@ public sealed class SubscriptionDto
 
     public DateTime? ExpireTime { get; set; }
 }
+
+public sealed class AppUpdateBroadcastInput
+{
+    /// <summary>本次发布唯一标识（如 2026.12.25-v1.8.0），用于防重推送；手动发送可留空</summary>
+    public string? ReleaseKey { get; set; }
+
+    /// <summary>更新内容（对应 thing1.DATA，最多 20 字）</summary>
+    public string? Content { get; set; }
+
+    /// <summary>温馨提示（对应 thing3.DATA，最多 20 字，留空自动填默认提示）</summary>
+    public string? Tip { get; set; }
+
+    /// <summary>是否由发版配置自动触发（为 true 且内容为空时静默跳过，不报错）</summary>
+    public bool AutoTrigger { get; set; }
+}
+
+public sealed class AppUpdateBroadcastResultDto
+{
+    public bool AlreadySent { get; set; }
+
+    public string ReleaseKey { get; set; } = string.Empty;
+
+    public string Content { get; set; } = string.Empty;
+
+    public string Tip { get; set; } = string.Empty;
+
+    public int TargetCount { get; set; }
+
+    public int SentCount { get; set; }
+
+    public int FailedCount { get; set; }
+
+    public DateTime? SentAt { get; set; }
+
+    public string? Message { get; set; }
+}
+
+public sealed class AppUpdateBroadcastStatusDto
+{
+    public int SubscriberCount { get; set; }
+
+    public string? TemplateId { get; set; }
+
+    public string? LastReleaseKey { get; set; }
+
+    public string? LastContent { get; set; }
+
+    public string? LastTip { get; set; }
+
+    public int LastTargetCount { get; set; }
+
+    public int LastSentCount { get; set; }
+
+    public int LastFailedCount { get; set; }
+
+    public DateTime? LastSentAt { get; set; }
+}
