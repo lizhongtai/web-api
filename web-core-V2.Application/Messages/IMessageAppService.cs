@@ -22,4 +22,10 @@ public interface IMessageAppService
     Task<AppUpdateBroadcastStatusDto> GetAppUpdateBroadcastStatusAsync();
 
     Task<AppUpdateBroadcastResultDto> BroadcastAppUpdateAsync([FromBody] AppUpdateBroadcastInput input);
+
+    Task<AppUpdatePendingPlanDto> SaveAppUpdatePlanAsync([FromBody] AppUpdatePendingPlanInput input);
+
+    Task<bool> CancelAppUpdatePlanAsync();
+
+    Task<AppUpdateCheckReleaseResultDto> CheckAppUpdateReleaseAsync([FromBody] AppUpdateCheckReleaseInput input);
 }

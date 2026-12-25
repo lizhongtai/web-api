@@ -69,7 +69,10 @@ public sealed class ScheduleReminderJob(IServiceScopeFactory scopeFactory)
 
         var now = DateTime.UtcNow;
         var tasks = await notificationTaskRepo.AsQueryable()
-            .Where(x => x.Status == (int)NotificationStatus.Pending && x.SendAt <= now && x.IsDeleted == false)
+            .Where(x => x.Status == (int)NotificationStatus.Pending &&
+                        x.TemplateCode != AppConstants.TemplateCode.AppUpdate &&
+                        x.SendAt <= now &&
+                        x.IsDeleted == false)
             .OrderBy(x => x.SendAt)
             .Take(200)
             .ToListAsync();
@@ -221,7 +224,9 @@ public sealed class NotificationRetryJob(IServiceScopeFactory scopeFactory)
         await notificationTaskRepo.Updateable()
             .SetColumns(x => x.Status == pending)
             .SetColumns(x => x.RetryCount == x.RetryCount + 1)
-            .Where(x => x.Status == (int)NotificationStatus.Failed && x.RetryCount < 5 &&
+            .Where(x => x.Status == (int)NotificationStatus.Failed &&
+                        x.TemplateCode != AppConstants.TemplateCode.AppUpdate &&
+                        x.RetryCount < 5 &&
                         x.SendAt >= DateTime.UtcNow.AddDays(-1))
             .ExecuteCommandAsync();
     });

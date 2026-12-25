@@ -141,4 +141,54 @@ public sealed class AppUpdateBroadcastStatusDto
     public int LastFailedCount { get; set; }
 
     public DateTime? LastSentAt { get; set; }
+
+    public bool LastAutoTrigger { get; set; }
+
+    /// <summary>当前生效的待发自动推送计划（新版正式版上线后任意首位用户打开即自动触发）</summary>
+    public AppUpdatePendingPlanDto? PendingRelease { get; set; }
+}
+
+public sealed class AppUpdatePendingPlanInput
+{
+    /// <summary>微信公众平台正式发版版本号，例如 1.0.8 或 2026.12.25-v1.0.8</summary>
+    public string? ReleaseKey { get; set; }
+
+    /// <summary>更新内容（对应 thing1.DATA，最多 20 字）</summary>
+    public string? Content { get; set; }
+
+    /// <summary>温馨提示（对应 thing3.DATA，最多 20 字，留空默认「点击进入体验最新功能」）</summary>
+    public string? Tip { get; set; }
+}
+
+public sealed class AppUpdatePendingPlanDto
+{
+    public long TaskId { get; set; }
+
+    public string ReleaseKey { get; set; } = string.Empty;
+
+    public string Content { get; set; } = string.Empty;
+
+    public string Tip { get; set; } = string.Empty;
+
+    public DateTime? CreatedAt { get; set; }
+}
+
+public sealed class AppUpdateCheckReleaseInput
+{
+    /// <summary>wx.getAccountInfoSync().miniProgram.version</summary>
+    public string? ClientVersion { get; set; }
+
+    /// <summary>wx.getAccountInfoSync().miniProgram.envVersion</summary>
+    public string? EnvVersion { get; set; }
+}
+
+public sealed class AppUpdateCheckReleaseResultDto
+{
+    public bool Triggered { get; set; }
+
+    public string? ReleaseKey { get; set; }
+
+    public int SentCount { get; set; }
+
+    public string? Message { get; set; }
 }
