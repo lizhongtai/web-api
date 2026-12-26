@@ -186,13 +186,16 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             throw BusinessException.Forbidden("该学生不在本节课的学生名单中");
         }
 
-        // 学生/家长扫码禁止客户端自填 Status，仅老师/管理员代签可指定状态
+        // 学生/家长扫码禁止客户端自填 Status 与 SignInTime，仅老师/管理员代签可指定
+        var signInTime = isProxySignIn && input.SignInTime.HasValue
+            ? NormalizeUtc(input.SignInTime.Value)
+            : now;
         int status = isProxySignIn ? input.Status : (int)AttendanceStatus.Present;
         if (scheduleStudent?.Status == (int)ScheduleStudentStatus.Leave)
         {
             status = (int)AttendanceStatus.Leave;
         }
-        else if (now > schedule.EndTime && status == (int)AttendanceStatus.Present)
+        else if (signInTime > schedule.EndTime && status == (int)AttendanceStatus.Present)
         {
             status = (int)AttendanceStatus.Late;
         }
@@ -210,7 +213,7 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
             StudentId = studentId
         };
         attendance.Status = status;
-        attendance.SignInTime = now;
+        attendance.SignInTime = signInTime;
         attendance.SignInType = resolvedSignInType;
         attendance.Remark = input.Remark;
         attendance.OperatorId = CurrentUser.UserId;
@@ -238,10 +241,10 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
                         .UpdateColumns(x => new { x.Status, x.SignInTime, x.SignInType, x.Remark, x.OperatorId, x.UpdatedTime, x.UpdatedUserId })
                         .ExecuteCommandAsync();
                 }
-                await WriteLogAsync(attendance.Id, existing?.Status, status, existing?.SignInTime, now, input.Remark, CurrentUser.UserId);
+                await WriteLogAsync(attendance.Id, existing?.Status, status, existing?.SignInTime, signInTime, input.Remark, CurrentUser.UserId);
 
                 // 事务内写发件箱，保证事件不丢（doc 11）
-                await _outbox.WriteAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: existing is null, signInType: resolvedSignInType), "Schedule");
+                await _outbox.WriteAsync(await BuildAttendanceEvent(schedule, studentId, status, signInTime, isNew: existing is null, signInType: resolvedSignInType), "Schedule");
                 _sqlSugarClient.AsTenant().CommitTran();
             }
             catch
@@ -262,7 +265,7 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         }
 
         // 事务提交后再推送实时事件
-        await PublishAsync(await BuildAttendanceEvent(schedule, studentId, status, now, isNew: existing is null, signInType: resolvedSignInType));
+        await PublishAsync(await BuildAttendanceEvent(schedule, studentId, status, signInTime, isNew: existing is null, signInType: resolvedSignInType));
 
         // 推给该学生的所有家长（签到/代签都会通知，家长端消息中心可见）
         if (_messageWriter is not null)
@@ -359,6 +362,13 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         return await ToDtoAsync(attendance, studentId);
     }
 
+    private static DateTime NormalizeUtc(DateTime dt) => dt.Kind switch
+    {
+        DateTimeKind.Utc => dt,
+        DateTimeKind.Local => dt.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+    };
+
     private static DateTime ToChinaTime(DateTime dt)
         => (dt.Kind == DateTimeKind.Utc ? dt : DateTime.SpecifyKind(dt, DateTimeKind.Utc)).AddHours(8);
 
@@ -398,12 +408,25 @@ public sealed class AttendanceAppService : IAttendanceAppService, IDynamicApiCon
         attendance.Status = input.Status;
         attendance.Remark = input.Remark;
         attendance.OperatorId = CurrentUser.UserId;
-        // 老师手动将未签到改为已到课/迟到时，同步记录为「老师签到」并补齐签到时间
-        if (oldStatus == (int)AttendanceStatus.NotSigned &&
-            (input.Status == (int)AttendanceStatus.Present || input.Status == (int)AttendanceStatus.Late))
+        // 老师手动改为已到课/迟到时，支持写入自定义签到时间并补齐来源
+        if (input.Status == (int)AttendanceStatus.Present || input.Status == (int)AttendanceStatus.Late)
         {
-            attendance.SignInTime ??= now;
-            attendance.SignInType = (int)SignInType.Manual;
+            if (input.SignInTime.HasValue)
+            {
+                attendance.SignInTime = NormalizeUtc(input.SignInTime.Value);
+            }
+            else if (oldStatus == (int)AttendanceStatus.NotSigned)
+            {
+                attendance.SignInTime ??= now;
+            }
+
+            if (oldStatus == (int)AttendanceStatus.NotSigned ||
+                !IsBillableStatus(oldStatus) ||
+                attendance.SignInType == 0)
+            {
+                attendance.SignInTime ??= now;
+                attendance.SignInType = (int)SignInType.Manual;
+            }
         }
         CurrentUser.FillUpdate(attendance, CurrentUser.UserId);
 

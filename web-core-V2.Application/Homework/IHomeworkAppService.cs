@@ -30,6 +30,8 @@ public interface IHomeworkAppService
 
     Task<bool> ReviewSubmissionAsync(long submissionId, [FromBody] ReviewInput input);
 
+    Task<long> ReviewStudentAsync(long id, long studentId, [FromBody] ReviewInput input);
+
     /// <summary>内部调用：父母确认通过后执行作业完成</summary>
     Task InternalCompleteAsync(long studentId, long homeworkId, string? remark, bool byParent);
 

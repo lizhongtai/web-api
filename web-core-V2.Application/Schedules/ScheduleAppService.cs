@@ -1184,7 +1184,7 @@ public sealed class ScheduleAppService : IScheduleAppService, IDynamicApiControl
 
         detail.StudentDetails = await _scheduleStudentRepo.AsQueryable()
             .InnerJoin<Student>((ss, s) => ss.StudentId == s.Id)
-            .LeftJoin<Attendance>((ss, s, a) => a.ScheduleId == ss.ScheduleId && a.StudentId == ss.StudentId)
+            .LeftJoin<Attendance>((ss, s, a) => a.ScheduleId == ss.ScheduleId && a.StudentId == ss.StudentId && a.IsDeleted == false)
             .Where((ss, s, a) => ss.ScheduleId == schedule.Id && ss.TenantId == CurrentUser.TenantId && ss.IsDeleted == false)
             .Select((ss, s, a) => new ScheduleStudentDto
             {

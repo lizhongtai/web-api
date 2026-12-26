@@ -12,6 +12,9 @@ public sealed class SignInInput
     public int SignInType { get; set; } = (int)web_core_V2.Core.Domain.Enums.SignInType.Manual;
 
     public string? Remark { get; set; }
+
+    /// <summary>老师/管理员代签时指定的签到时间（UTC，选填；不传默认服务器当前时间）</summary>
+    public DateTime? SignInTime { get; set; }
 }
 
 public sealed class SignOutInput
@@ -29,6 +32,9 @@ public sealed class UpdateAttendanceInput
     public string? Remark { get; set; }
 
     public string? Reason { get; set; }
+
+    /// <summary>老师/管理员修改考勤时指定的签到时间（UTC，选填；传入时同步更新 SignInTime）</summary>
+    public DateTime? SignInTime { get; set; }
 }
 
 public sealed class AttendanceDto

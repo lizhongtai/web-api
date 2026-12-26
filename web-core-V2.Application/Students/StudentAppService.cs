@@ -717,7 +717,8 @@ public sealed class StudentAppService : IStudentAppService, IDynamicApiControlle
                 Status = a.Status,
                 StartTime = s.StartTime,
                 EndTime = s.EndTime,
-                Time = a.SignInTime ?? s.StartTime
+                Time = a.SignInTime ?? s.StartTime,
+                SignInTime = a.SignInTime
             })
             .ToPageListAsync(query.Page, query.Take, total);
 

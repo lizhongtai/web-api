@@ -22,6 +22,10 @@ namespace web_core_V2.Application.Homeworks;
 [Authorize]
 public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiController, IScoped
 {
+    private const string OfflineSubmitMarker = "【线下提交】";
+
+    private static bool IsOfflineContent(string? content) =>
+        string.Equals(content?.Trim(), OfflineSubmitMarker, StringComparison.Ordinal);
 
     private readonly IMessageWriter _messageWriter;
     private readonly ParentUserLookup _parentLookup;
@@ -540,6 +544,11 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             }
         }
 
+        foreach (var st in detail.Students)
+        {
+            st.IsOffline = IsOfflineContent(st.Remark);
+        }
+
         detail.StudentCount = detail.Students.Count;
         detail.SubmittedCount = detail.Students.Count(x => x.Status >= (int)HomeworkStudentStatus.Submitted);
         detail.ReviewedCount = detail.Students.Count(x => x.Status >= (int)HomeworkStudentStatus.Reviewed);
@@ -602,7 +611,8 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
                             SignatureData = fb?.SignatureData,
                             HasFlower = fb?.HasFlower ?? false,
                             TeacherName = fb?.TeacherName,
-                            ReviewedTime = fb?.ReviewedTime
+                            ReviewedTime = fb?.ReviewedTime,
+                            IsOffline = IsOfflineContent(sub.Content)
                         };
 
                         var myFiles = await _submissionFileRepo.AsQueryable()
@@ -1784,6 +1794,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
 
         foreach (var row in rows.Where(x => x.Id > 0))
         {
+            row.IsOffline = IsOfflineContent(row.Content);
             var files = await _submissionFileRepo.AsQueryable()
                 .InnerJoin<FileResource>((sf, fr) => sf.FileId == fr.Id)
                 .Where((sf, fr) => sf.SubmissionId == row.Id)
@@ -1838,6 +1849,67 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
         var homework = await GetOwnedAsync(homeworkStudent.HomeworkId, requireManager: true);
         var teacherId = isAdmin ? (CurrentUser.GetTeacherId() ?? homework.TeacherId) : CurrentUser.RequireTeacherId();
 
+        await ApplyReviewCoreAsync(homework, homeworkStudent, submission, isNewSubmission: false, teacherId, input);
+        return true;
+    }
+
+    [Route("/api/homeworks/{id:long}/students/{studentId:long}/review")]
+    [HttpPost]
+    [OperationLog("Homework", "Review")]
+    public async Task<long> ReviewStudentAsync(long id, long studentId, [FromBody] ReviewInput input)
+    {
+        var isAdmin = CurrentUser.IsSuperAdmin || CurrentUser.IsInRole(AppConstants.Role.TenantAdmin);
+        if (!isAdmin && !CurrentUser.IsInRole(AppConstants.Role.Teacher))
+        {
+            throw BusinessException.Forbidden("仅老师或管理员可批改作业");
+        }
+
+        var homework = await GetOwnedAsync(id, requireManager: true);
+        var teacherId = isAdmin ? (CurrentUser.GetTeacherId() ?? homework.TeacherId) : CurrentUser.RequireTeacherId();
+
+        var homeworkStudent = await _homeworkStudentRepo.AsQueryable()
+            .Where(x => x.HomeworkId == id && x.StudentId == studentId &&
+                        x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+            .FirstAsync() ?? throw BusinessException.NotFound("该学员不在本份作业名单中");
+
+        var submission = await _submissionRepo.AsQueryable()
+            .Where(x => x.HomeworkStudentId == homeworkStudent.Id &&
+                        x.TenantId == CurrentUser.TenantId && x.IsDeleted == false)
+            .OrderByDescending(x => x.SubmitTime)
+            .OrderByDescending(x => x.Id)
+            .FirstAsync();
+
+        var isNewSubmission = submission is null;
+        if (submission is null)
+        {
+            if (!input.OfflineSubmitted)
+            {
+                throw BusinessException.Param("该学员尚未提交作业，请先勾选「线下提交」");
+            }
+
+            submission = new Submission
+            {
+                HomeworkStudentId = homeworkStudent.Id,
+                SubmitTime = DateTime.UtcNow,
+                Content = OfflineSubmitMarker,
+                Status = (int)SubmissionStatus.Reviewed,
+                Score = input.Score,
+                IsLate = false
+            };
+            CurrentUser.FillCreate(submission, CurrentUser.TenantId, CurrentUser.UserId);
+        }
+
+        return await ApplyReviewCoreAsync(homework, homeworkStudent, submission, isNewSubmission, teacherId, input);
+    }
+
+    private async Task<long> ApplyReviewCoreAsync(
+        Homework homework,
+        HomeworkStudent homeworkStudent,
+        Submission submission,
+        bool isNewSubmission,
+        long teacherId,
+        ReviewInput input)
+    {
         if (input.Score.HasValue)
         {
             if (!homework.ScoreEnabled)
@@ -1856,45 +1928,54 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             }
         }
 
-        var now = DateTime.UtcNow;
         submission.Score = input.Score;
         submission.Status = (int)SubmissionStatus.Reviewed;
-        CurrentUser.FillUpdate(submission, CurrentUser.UserId);
-
-        var feedback = await _homeworkFeedbackRepo.AsQueryable()
-            .Where(x => x.SubmissionId == submissionId && x.TenantId == CurrentUser.TenantId)
-            .FirstAsync();
-
-        var isNewFeedback = feedback is null;
-        if (feedback is null)
+        if (!isNewSubmission)
         {
-            feedback = new HomeworkFeedback
-            {
-                SubmissionId = submissionId,
-                TeacherId = teacherId,
-                ReviewStatus = (int)ReviewStatus.Reviewed
-            };
-            CurrentUser.FillCreate(feedback, CurrentUser.TenantId, CurrentUser.UserId);
-        }
-        else
-        {
-            CurrentUser.FillUpdate(feedback, CurrentUser.UserId);
-        }
-
-        feedback.Score = input.Score;
-        feedback.Comment = input.Comment;
-        feedback.HasFlower = input.HasFlower;
-        if (!string.IsNullOrWhiteSpace(input.SignatureData))
-        {
-            feedback.SignatureData = input.SignatureData;
+            CurrentUser.FillUpdate(submission, CurrentUser.UserId);
         }
 
         _sqlSugarClient.AsTenant().BeginTran();
         try
         {
-            await _submissionRepo.Updateable(submission)
-                .UpdateColumns(x => new { x.Score, x.Status, x.UpdatedTime, x.UpdatedUserId })
-                .ExecuteCommandAsync();
+            if (isNewSubmission)
+            {
+                submission.Id = await _submissionRepo.Insertable(submission).ExecuteReturnBigIdentityAsync();
+            }
+            else
+            {
+                await _submissionRepo.Updateable(submission)
+                    .UpdateColumns(x => new { x.Score, x.Status, x.UpdatedTime, x.UpdatedUserId })
+                    .ExecuteCommandAsync();
+            }
+
+            var feedback = await _homeworkFeedbackRepo.AsQueryable()
+                .Where(x => x.SubmissionId == submission.Id && x.TenantId == CurrentUser.TenantId)
+                .FirstAsync();
+
+            var isNewFeedback = feedback is null;
+            if (feedback is null)
+            {
+                feedback = new HomeworkFeedback
+                {
+                    SubmissionId = submission.Id,
+                    TeacherId = teacherId,
+                    ReviewStatus = (int)ReviewStatus.Reviewed
+                };
+                CurrentUser.FillCreate(feedback, CurrentUser.TenantId, CurrentUser.UserId);
+            }
+            else
+            {
+                CurrentUser.FillUpdate(feedback, CurrentUser.UserId);
+            }
+
+            feedback.Score = input.Score;
+            feedback.Comment = input.Comment;
+            feedback.HasFlower = input.HasFlower;
+            if (!string.IsNullOrWhiteSpace(input.SignatureData))
+            {
+                feedback.SignatureData = input.SignatureData;
+            }
 
             if (isNewFeedback)
             {
@@ -1981,7 +2062,8 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             AppConstants.TemplateCode.HomeworkReviewed,
             reviewWxData,
             page: $"pages/hw-detail/hw-detail?id={homework.Id}");
-            return true;
+
+        return submission.Id;
     }
 
     private async Task ReplaceHomeworkFilesAsync(long homeworkId, List<long> fileIds)

@@ -194,5 +194,8 @@ public sealed class StudentHistoryDto
 
     public DateTime Time { get; set; }
 
+    /// <summary>真实签到时间（仅考勤记录返回，未签到为 null）</summary>
+    public DateTime? SignInTime { get; set; }
+
     public string TimeLabel => (StartTime.Kind == DateTimeKind.Utc ? StartTime : DateTime.SpecifyKind(StartTime, DateTimeKind.Utc)).AddHours(8).ToString("yyyy-MM-dd HH:mm");
 }

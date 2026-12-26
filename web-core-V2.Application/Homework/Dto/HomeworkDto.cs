@@ -84,6 +84,9 @@ public sealed class ReviewInput
 
     /// <summary>是否赠送小红花</summary>
     public bool HasFlower { get; set; }
+
+    /// <summary>未线上提交时是否按「线下提交」补建记录并批改</summary>
+    public bool OfflineSubmitted { get; set; }
 }
 
 public class HomeworkListDto
@@ -208,6 +211,9 @@ public sealed class HomeworkStudentDto
 
     /// <summary>完成备注（= Submission.Content，作业线下完成后选填）</summary>
     public string? Remark { get; set; }
+
+    /// <summary>是否由老师按「线下提交」登记</summary>
+    public bool IsOffline { get; set; }
 }
 
 public sealed class SubmissionDto
@@ -243,6 +249,9 @@ public sealed class SubmissionDto
 
     /// <summary>批改时间</summary>
     public DateTime? ReviewedTime { get; set; }
+
+    /// <summary>是否由老师按「线下提交」登记</summary>
+    public bool IsOffline { get; set; }
 
     public List<SubmissionFileDto> Files { get; set; } = [];
 }
