@@ -450,6 +450,7 @@ public sealed class HomeworkAppService : IHomeworkAppService, IDynamicApiControl
             .Select(x => x.RealName)
             .FirstAsync();
         detail.ContentPreview = CleanPreviewText(homework.Content);
+        await FillScheduleInfoAsync([detail]);
 
         var hwFiles = await _homeworkFileRepo.AsQueryable()
             .InnerJoin<FileResource>((hf, fr) => hf.FileId == fr.Id)
