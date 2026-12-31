@@ -127,6 +127,14 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
                 .WhereIF(tenantId > 0, x => x.TenantId == tenantId)
                 .ToListAsync();
 
+            if (openIdUsers.Count == 0 && tenantId > 0)
+            {
+                // 跨租户或超管切换机构后回退按 OpenId 全局匹配，避免静默登录误报未绑定
+                openIdUsers = await _sysUserRepo.AsQueryable()
+                    .Where(x => x.IsDeleted == false && x.OpenId == session.OpenId)
+                    .ToListAsync();
+            }
+
             if (openIdUsers.Count == 0)
             {
                 throw new BusinessException(
@@ -144,8 +152,44 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
                     "当前微信未绑定系统手机号账号，请使用已登记的手机号快捷登录或联系管理员开通",
                     401);
             }
+
+            long? overrideTenantId = null;
+            if (tenantId > 0 && user.TenantId != tenantId)
+            {
+                if ((UserType)user.UserType == UserType.SuperAdmin)
+                {
+                    var targetTenantExists = await _sysTenantRepo.AsQueryable()
+                        .Where(t => t.Id == tenantId && t.IsDeleted == false)
+                        .AnyAsync();
+                    if (targetTenantExists)
+                    {
+                        overrideTenantId = tenantId;
+                    }
+                }
+                else
+                {
+                    var targetUser = await _sysUserRepo.AsQueryable()
+                        .Where(x => x.TenantId == tenantId &&
+                                    x.Mobile == user.Mobile &&
+                                    x.Status == (int)CommonStatus.Enabled &&
+                                    x.IsDeleted == false)
+                        .OrderBy(x => x.Id)
+                        .FirstAsync();
+                    if (targetUser is not null)
+                    {
+                        user = targetUser;
+                    }
+                }
+            }
+
+            return await ApplyWechatProfileAndBuildLoginResultAsync(user, input, overrideTenantId);
         }
 
+        return await ApplyWechatProfileAndBuildLoginResultAsync(user, input, null);
+    }
+
+    private async Task<LoginResultDto> ApplyWechatProfileAndBuildLoginResultAsync(SysUser user, WechatLoginInput input, long? overrideTenantId)
+    {
         // 仅当账号尚未设置真实昵称或头像时才补全微信资料，避免覆盖系统已登记的真实姓名
         var incomingNickname = input.Nickname?.Trim();
         var shouldUpdateNickname = !string.IsNullOrWhiteSpace(incomingNickname) &&
@@ -168,7 +212,7 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
                 .ExecuteCommandAsync();
         }
 
-        return await BuildLoginResultAsync(user, isNewUser: false);
+        return await BuildLoginResultAsync(user, isNewUser: false, overrideTenantId: overrideTenantId);
     }
 
     /// <summary>账号密码登录（PBKDF2 校验 + 历史哈希无感升级 + 连续失败锁定）</summary>
@@ -283,9 +327,37 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             throw new BusinessException(ErrorCode.TokenExpired, "RefreshToken 无效", 401);
         }
 
-        var userIdString = await _redis.GetAsync($"refresh_token_identity:{input.RefreshToken}");
-        if (string.IsNullOrEmpty(userIdString) || !long.TryParse(userIdString, out var userId))
+        var tokenPayload = await _redis.GetAsync($"refresh_token_identity:{input.RefreshToken}");
+        if (string.IsNullOrEmpty(tokenPayload))
         {
+            throw new BusinessException(ErrorCode.TokenExpired, "RefreshToken 已失效，请重新登录", 401);
+        }
+
+        var parts = tokenPayload.Split('|');
+        if (!long.TryParse(parts[0], out var userId) || userId <= 0)
+        {
+            throw new BusinessException(ErrorCode.TokenExpired, "RefreshToken 已失效，请重新登录", 401);
+        }
+
+        bool hasIssuedUnix = false;
+        long parsedIssuedUnix = 0;
+        if (parts.Length >= 2)
+        {
+            hasIssuedUnix = long.TryParse(parts[1], out parsedIssuedUnix);
+        }
+
+        long storedTenantId = 0;
+        if (parts.Length >= 3)
+        {
+            long.TryParse(parts[2], out storedTenantId);
+        }
+
+        var validAfterRaw = await _redis.GetAsync($"auth:rt_valid_after:{userId}");
+        if (!string.IsNullOrEmpty(validAfterRaw) &&
+            long.TryParse(validAfterRaw, out var validAfterUnix) &&
+            (!hasIssuedUnix || parsedIssuedUnix < validAfterUnix))
+        {
+            await _redis.RemoveAsync($"refresh_token_identity:{input.RefreshToken}");
             throw new BusinessException(ErrorCode.TokenExpired, "RefreshToken 已失效，请重新登录", 401);
         }
 
@@ -298,22 +370,25 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             throw new BusinessException(ErrorCode.TokenExpired, "用户不存在或已停用", 401);
         }
 
+        long? overrideTenantId = null;
+        if (storedTenantId > 0 && storedTenantId != user.TenantId && (UserType)user.UserType == UserType.SuperAdmin)
+        {
+            overrideTenantId = storedTenantId;
+        }
+
         await _redis.RemoveAsync($"refresh_token_identity:{input.RefreshToken}");
-        return await BuildLoginResultAsync(user, false);
+        return await BuildLoginResultAsync(user, false, overrideTenantId);
     }
 
     [Route("/api/auth/logout")]
     [HttpPost]
     [Authorize]
-    public async Task LogoutAsync()
+    public async Task LogoutAsync([FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] LogoutInput? input = null)
     {
-        var existingToken = await _redis.GetAsync($"refresh_token:{CurrentUser.UserId}");
-        if (!string.IsNullOrWhiteSpace(existingToken))
+        if (!string.IsNullOrWhiteSpace(input?.RefreshToken))
         {
-            await _redis.RemoveAsync($"refresh_token_identity:{existingToken}");
+            await _redis.RemoveAsync($"refresh_token_identity:{input.RefreshToken.Trim()}");
         }
-
-        await _redis.RemoveAsync($"refresh_token:{CurrentUser.UserId}");
 
         var authHeader = Furion.App.HttpContext?.Request.Headers.Authorization.ToString();
         if (!string.IsNullOrWhiteSpace(authHeader) && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
@@ -463,7 +538,12 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             .UpdateColumns(x => new { x.PasswordHash, x.UpdatedTime, x.UpdatedUserId })
             .ExecuteCommandAsync();
 
-        // 撤销已有刷新令牌，强制重新登录或使用新凭证
+        // 标记改密时间戳，全端所有历史 RefreshToken 立即作废（同时清理旧单端 key 兼容过渡期）
+        await _redis.SetAsync(
+            $"auth:rt_valid_after:{CurrentUser.UserId}",
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
+            TimeSpan.FromDays(35));
+
         var existingToken = await _redis.GetAsync($"refresh_token:{CurrentUser.UserId}");
         if (!string.IsNullOrWhiteSpace(existingToken))
         {
@@ -668,17 +748,11 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
 
         var token = _jwt.CreateToken(tokenUser, roles, teacher?.Id, student?.Id);
 
-        // 覆盖前先吊销旧 RefreshToken，确保登出/改密时不会残留可刷新的历史令牌
-        var previousToken = await _redis.GetAsync($"refresh_token:{user.Id}");
-        if (!string.IsNullOrWhiteSpace(previousToken))
-        {
-            await _redis.RemoveAsync($"refresh_token_identity:{previousToken}");
-        }
-
-        await _redis.SetAsync($"refresh_token:{user.Id}", token.RefreshToken, token.RefreshTokenExpires - DateTime.UtcNow);
+        // 多端独立持久化 RefreshToken（避免电脑 Web 后台与手机小程序互踢）
+        var issuedUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         await _redis.SetAsync(
             $"refresh_token_identity:{token.RefreshToken}",
-            user.Id.ToString(),
+            $"{user.Id}|{issuedUnix}|{effectiveTenantId}",
             token.RefreshTokenExpires - DateTime.UtcNow);
 
         // 先留存「上次登录时间」，再覆盖为本次登录时间（登录后欢迎提示用）
@@ -694,7 +768,7 @@ public sealed class AuthAppService : IAuthAppService, IDynamicApiController, ISc
             AccessTokenExpires = token.AccessTokenExpires,
             RefreshTokenExpires = token.RefreshTokenExpires,
             UserId = user.Id,
-            TenantId = user.TenantId,
+            TenantId = effectiveTenantId,
             UserType = user.UserType,
             Nickname = user.Nickname,
             AvatarUrl = user.AvatarUrl,

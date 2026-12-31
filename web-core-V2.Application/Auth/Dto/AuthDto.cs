@@ -41,6 +41,11 @@ public sealed class RefreshTokenInput
     public string RefreshToken { get; set; } = string.Empty;
 }
 
+public sealed class LogoutInput
+{
+    public string? RefreshToken { get; set; }
+}
+
 /// <summary>
 /// 修改本人资料（小程序「个人资料」页）。
 /// 只开放昵称与头像 —— 手机号是登录账号，变更需走管理端，避免绕过校验改掉登录凭据。

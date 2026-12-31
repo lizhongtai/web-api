@@ -12,7 +12,7 @@ public interface IAuthAppService
 
     Task<LoginResultDto> RefreshAsync([FromBody] RefreshTokenInput input);
 
-    Task LogoutAsync();
+    Task LogoutAsync([FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] LogoutInput? input = null);
 
     Task<CurrentUserDto> GetMeAsync();
 
